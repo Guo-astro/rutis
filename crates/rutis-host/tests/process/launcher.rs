@@ -154,16 +154,39 @@ fn one_sigterm_to_an_npm_script_group_runs_cleanup_once() {
     stop_during_apply(Entry::NpmScript, Target::Group, None);
 }
 
+#[test]
+fn one_group_sigterm_after_a_group_reload_runs_cleanup_once() {
+    stop_during_apply(Entry::Launcher, Target::GroupAfterReload, None);
+}
+
+#[test]
+fn a_pid_sigterm_after_a_group_sigterm_forces_shutdown() {
+    for pid in [Target::Pid, Target::HostPid] {
+        stop_during_apply(Entry::Launcher, Target::Group, Some(pid));
+    }
+}
+
+#[test]
+fn separate_pid_signals_through_npm_force_shutdown() {
+    for entry in [Entry::Npx, Entry::NpmScript] {
+        stop_during_apply(entry, Target::HostPid, Some(Target::Pid));
+        stop_during_apply(entry, Target::Pid, Some(Target::HostPid));
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Entry {
     Launcher,
     Npx,
     NpmScript,
 }
 
+#[derive(Debug, Clone, Copy)]
 enum Target {
     Pid,
     HostPid,
     Group,
+    GroupAfterReload,
 }
 
 fn stop_during_apply(entry: Entry, first: Target, second: Option<Target>) {
@@ -182,9 +205,13 @@ import {{ definePlugin }} from '{sdk}'
 import {{ existsSync, appendFileSync }} from 'node:fs'
 import {{ setTimeout }} from 'node:timers/promises'
 export default definePlugin({{ async apply(ctx, config) {{
-    ctx.effect(() => appendFileSync(config.cleanup, 'cleaned\n'))
+    const wait = async () => {{ while (!existsSync(config.release)) await setTimeout(10) }}
+    ctx.effect(async () => {{
+        if (config.reload) await wait()
+        appendFileSync(config.cleanup, 'cleaned\n')
+    }})
     console.log('entered apply; host pid ' + process.ppid)
-    while (!existsSync(config.release)) await setTimeout(10)
+    if (!config.reload) await wait()
 }} }})
 "#
     );
@@ -193,7 +220,7 @@ export default definePlugin({{ async apply(ctx, config) {{
     std::fs::write(dir.path().join("plugin.mjs"), plugin).unwrap();
     let config = json!({
         "runtimes": { "node": { "runtime": repo().join("node/rutis-runtime") } },
-        "rows": [{ "id": "probe", "name": "./plugin.mjs", "config": { "release": release, "cleanup": cleanup } }]
+        "rows": [{ "id": "probe", "name": "./plugin.mjs", "config": { "release": release, "cleanup": cleanup, "reload": matches!(first, Target::GroupAfterReload) } }]
     });
     std::fs::write(dir.path().join("rutis.json"), config.to_string()).unwrap();
     let mut host = if npm {
@@ -224,9 +251,13 @@ export default definePlugin({{ async apply(ctx, config) {{
         let (_, pid) = line.split_once("entered apply; host pid ")?;
         pid.trim().parse::<i32>().ok()
     });
+    if matches!(first, Target::GroupAfterReload) {
+        signal(&host, libc::SIGUSR1, true);
+        host.wait_line(|line| line.starts_with("rutis-host: reloaded ").then_some(()));
+    }
     let send_term = |host: &Host, target: Target| match target {
         Target::Pid => signal(host, libc::SIGTERM, false),
-        Target::Group => signal(host, libc::SIGTERM, true),
+        Target::Group | Target::GroupAfterReload => signal(host, libc::SIGTERM, true),
         Target::HostPid => assert_eq!(unsafe { libc::kill(native_pid, libc::SIGTERM) }, 0),
     };
     send_term(&host, first);
@@ -240,7 +271,7 @@ export default definePlugin({{ async apply(ctx, config) {{
         assert_eq!(status.code(), Some(2), "{stderr}");
         assert!(
             stderr.contains("SIGTERM: cleanups did not finish"),
-            "{stderr}"
+            "{first:?} then {second:?}: {stderr}"
         );
         return;
     }

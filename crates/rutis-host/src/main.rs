@@ -155,6 +155,12 @@ fn command_usage(command: &str) -> String {
 }
 
 fn main() {
+    #[cfg(unix)]
+    if std::env::args_os().next().as_deref() == Some(std::ffi::OsStr::new(stop::GROUP_PROBE)) {
+        // Our parent closes the pipe to end the probe on a PID-only stop.
+        std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).ok();
+        return;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [command, rest @ ..] = args.as_slice() {
         if COMMANDS.contains(&command.as_str())

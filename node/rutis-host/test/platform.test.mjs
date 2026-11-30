@@ -119,6 +119,8 @@ test('the launcher passes the descriptor of --channel fd:<n> on to rutis-host', 
   cpSync(new URL('../bin/rutis-host.mjs', import.meta.url), launcher)
   const bin = join(dir, `node_modules/@arcships/rutis-host-${process.platform}-${process.arch}/bin`)
   mkdirSync(bin, { recursive: true })
+  // npm test runs this launcher in a lifecycle environment, like a real install.
+  execFileSync('sh', [new URL('../scripts/build-signal-group.sh', import.meta.url).pathname, join(bin, 'npm-signal-group.node')])
   // The stand-in writes its arguments to descriptor 3.
   writeFileSync(join(bin, 'rutis-host'), `#!${process.execPath}
 require('node:fs').writeSync(3, process.argv.slice(2).join(' '))
