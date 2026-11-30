@@ -62,7 +62,7 @@ usage:
                                               RUTIS_SHUTDOWN_TIMEOUT)
     run and dev: --prefix-output, --no-prefix-output
                                               start each line a plugin writes with its
-                                              row's name ([weather]); on in dev, off in run
+                                              row or runtime name; on in dev, off in run
     run: --watch-config                       read rutis.json again when it changes
                                               (SIGUSR1 does too, on Unix)
   rutis-host check [rutis.json] [--strict]    describe every row and Go or Swift binary; fail on what
@@ -875,10 +875,12 @@ fn print_row(
                          (\"runtimes\": {{ \"{key}\": {{ \"dir\": \"<directory>\" }} }})",
                         key = language.key()
                     ),
-                    None => outln!(
-                        "  install it where its runtime finds it (a runtime under runtimes), \
-                         or correct the row's name"
-                    ),
+                    None => {
+                        let hint = status::missing_npm_hint(name)
+                            .filter(|_| config.runtimes.node.is_none())
+                            .unwrap_or("install it where its runtime finds it (a runtime under runtimes), or correct the row's name");
+                        outln!("  {hint}");
+                    }
                 }
             }
         }

@@ -87,3 +87,44 @@ fn sigusr1_to_the_npm_launcher_reloads_the_configuration() {
     assert_eq!(status.code(), Some(0), "{context}");
     assert!(!stderr.contains("Debugger listening"), "{context}");
 }
+
+/// A service manager can stop the launcher while a Node row is still in apply.
+/// guarantee: host/stop-on-signal, host/exit-codes
+#[test]
+fn sigterm_to_the_launcher_during_a_finite_apply_exits_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = install(dir.path());
+    std::fs::write(dir.path().join("package.json"), r#"{ "type": "module" }"#).unwrap();
+    let sdk = rutis_host::config::file_url(&repo().join("node/rutis/src/index.mjs"));
+    let plugin = format!(
+        r#"
+import {{ definePlugin }} from '{sdk}'
+import {{ existsSync, appendFileSync }} from 'node:fs'
+import {{ setTimeout }} from 'node:timers/promises'
+export default definePlugin({{ async apply(ctx, config) {{
+    ctx.effect(() => appendFileSync(config.cleanup, 'cleaned\n'))
+    console.log('entered apply')
+    while (!existsSync(config.release)) await setTimeout(10)
+}} }})
+"#
+    );
+    let release = dir.path().join("release");
+    let cleanup = dir.path().join("cleanup");
+    std::fs::write(dir.path().join("plugin.mjs"), plugin).unwrap();
+    let config = json!({
+        "runtimes": { "node": { "runtime": repo().join("node/rutis-runtime") } },
+        "rows": [{ "id": "probe", "name": "./plugin.mjs", "config": { "release": release, "cleanup": cleanup } }]
+    });
+    std::fs::write(dir.path().join("rutis.json"), config.to_string()).unwrap();
+    let mut host = Host::start_through(&["node", launcher.to_str().unwrap()], &["run"], dir.path());
+    host.wait_lines(&["entered apply"]);
+    signal(&host, libc::SIGTERM, false);
+    host.wait_line(|line| {
+        line.starts_with("rutis-host: SIGTERM: stopping")
+            .then_some(())
+    });
+    std::fs::write(release, "").unwrap();
+    let (status, stderr, output) = host.exit();
+    assert_eq!(status.code(), Some(0), "{stderr}\n{output:?}");
+    assert_eq!(std::fs::read_to_string(cleanup).unwrap(), "cleaned\n");
+}
