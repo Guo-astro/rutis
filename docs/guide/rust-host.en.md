@@ -8,10 +8,10 @@ This is the API reference. To build a host open to plugins from the start, follo
 
 ```toml
 [dependencies]
-rutis = "0.23"
-rutis-loader = { version = "0.23", features = ["node"] }
-rutis-bridge = { version = "0.23", features = ["websocket"] }
-rutis-host = "0.23"                # connect::SpawnPlugin and languages start the local language runtimes
+rutis = "0.25"
+rutis-loader = { version = "0.25", features = ["node"] }
+rutis-bridge = { version = "0.25", features = ["websocket"] }
+rutis-host = "0.25"                # connect::SpawnPlugin and languages start the local language runtimes
 schemars = "1"                     # the config types Builtins::register decodes derive schemars::JsonSchema
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
@@ -105,6 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Mount from configuration | Implement `host::PluginFactory<C>` and use `root.plugin_with(factory, config)`: each load builds the plugin from the current config with `build`, and the returned `FiberView` can `update(config)`; the dependencies are listed in `injects()`, and its name in diagnostics is `name()` |
 | rutis-loader rows | `Builtins::register(name, build)`: the config is decoded as `C`, its schema generated from `C` (none for `serde_json::Value`); `register_with(name, \|build, config\| …)`: one copy built per instance; `register_raw(name, factory, schema)`: a `PluginFactory<serde_json::Value>` |
 | Read services | `get::<T>()`; by key `get_at(&key)`, provide with `provide_at(key, arc)`, the key a `host::Key<T>` (see [depend on services by name](#depend-on-services-by-name)); `require` / `require_at` are strict reads, of declared dependencies in a `DynPlugin`'s `apply` |
+| Wait for a plugin and keep its handle | `let view = root.plugin(plugin);` then `view.running(limit).await?;`. After it starts, use `view.dispose().await?;` to unload it. |
 | Stop | `root.shutdown().await` unloads everything and waits for the cleanups, with no time limit (how long is the host's choice); `shutdown_with_timeout(limit)` bounds the wait, its error naming the plugins and cleanups not finished ([default output](#default-output)); one plugin: `view.dispose()`, `view.restart()`, `view.dispose_with_timeout(limit)` |
 | Observe | `view.state()`, `view.watch()`, `root.diagnostics()`, `root.subscriptions()` |
 

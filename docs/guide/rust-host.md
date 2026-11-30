@@ -8,10 +8,10 @@
 
 ```toml
 [dependencies]
-rutis = "0.23"
-rutis-loader = { version = "0.23", features = ["node"] }
-rutis-bridge = { version = "0.23", features = ["websocket"] }
-rutis-host = "0.23"                # connect::SpawnPlugin 和 languages 启动本机的语言运行时
+rutis = "0.25"
+rutis-loader = { version = "0.25", features = ["node"] }
+rutis-bridge = { version = "0.25", features = ["websocket"] }
+rutis-host = "0.25"                # connect::SpawnPlugin 和 languages 启动本机的语言运行时
 schemars = "1"                     # Builtins::register 解码的配置类型派生 schemars::JsonSchema
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
@@ -105,6 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | 按配置装 | 实现 `host::PluginFactory<C>`，`root.plugin_with(factory, config)`：每次装载用 `build` 从当前配置构造插件，返回的 `FiberView` 可以 `update(config)`；依赖写在 `injects()` 里，诊断里的名字是 `name()` |
 | rutis-loader 的行 | `Builtins::register(name, build)`：配置按 `C` 解码，Schema 从 `C` 生成（`C` 是 `serde_json::Value` 时没有）；`register_with(name, \|build, config\| …)`：每个实例各构造一份；`register_raw(name, factory, schema)`：`PluginFactory<serde_json::Value>` |
 | 读服务 | `get::<T>()`；按键 `get_at(&key)`、提供 `provide_at(key, arc)`，键是 `host::Key<T>`（见[按名字依赖](#按名字依赖)）；`require` / `require_at` 是严格读取，在 `DynPlugin` 的 `apply` 里读声明过的依赖 |
+| 等待装载并保留句柄 | 用 `let view = root.plugin(plugin);` 取得句柄，`view.running(limit).await?;` 限时等待插件启动，随后可用 `view.dispose().await?;` 卸载。 |
 | 停下 | `root.shutdown().await` 卸载全部并等清理，不限时（等多久由宿主决定）；`shutdown_with_timeout(limit)` 限制等待，到时的错误写明还没结束的插件和清理（[默认输出](#默认输出)）；单个插件 `view.dispose()`、`view.restart()`、`view.dispose_with_timeout(limit)` |
 | 观察 | `view.state()`、`view.watch()`、`root.diagnostics()`、`root.subscriptions()` |
 
