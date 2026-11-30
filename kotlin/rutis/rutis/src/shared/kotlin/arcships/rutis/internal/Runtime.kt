@@ -807,7 +807,10 @@ class RuntimeState internal constructor(plugins: List<Plugin>, private val open:
             // up (an application's own plugin), within the deadline.
             val withdrawals = synchronized(lock) {
                 withdrawing.removeAll { it.isDone }
-                ArrayList(withdrawing)
+                // A services-only peer may already have stopped behind a relay. Its
+                // acknowledgement cannot own this app's cleanup deadline. shutdown()
+                // still flushes the queued withdrawals before closing the channel.
+                if (servicesOnly && closing) emptyList() else ArrayList(withdrawing)
             }
             if (withdrawals.isNotEmpty()) {
                 withTimeoutOrNull(waitBudget) { withdrawals.forEach { it.await() } }

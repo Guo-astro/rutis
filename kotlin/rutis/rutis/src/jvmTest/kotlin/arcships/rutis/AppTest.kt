@@ -184,6 +184,29 @@ class AppTest {
     }
 
     @Test
+    fun servicesOnlyStopCleansUpWhenThePeerCannotAnswerTheWithdrawal() {
+        val server = server()
+        val cleaned = CountDownLatch(1)
+        val reply = CountDownLatch(1)
+        val plugin = Rutis.define<Rutis.NoConfig>(name = "echo") { ctx, _ ->
+            ctx.provide("hello", AppGreeting("hi"))
+            ctx.effect { cleaned.countDown() }
+        }
+        val app = RutisApp(plugins = listOf(plugin), connect = server.address, id = "pad", token = "secret", servicesOnly = true)
+        app.start()
+        closing.add(AutoCloseable { reply.countDown(); app.stop() })
+        val told = CopyOnWriteArrayList<Pair<String, Map<*, *>>>()
+        val peer = host(server, "pad", told, servicesOnly = true) { method, _ ->
+            if (method == "services.withdraw") reply.await(10, TimeUnit.SECONDS)
+        }
+        peer.offer(1, listOf("services"))
+        until("the export") { told.of("services.announce").size == 1 }
+        app.stop()
+        assertTrue(cleaned.await(2, TimeUnit.SECONDS), "local cleanup waited for a reply from the departing peer")
+        until("the withdrawal") { told.of("services.withdraw").size == 1 }
+    }
+
+    @Test
     fun servicesOnlyRefusesAnOrdinaryGreetingBeforeInstalling() {
         val server = server()
         val lines = CopyOnWriteArrayList<String>()
