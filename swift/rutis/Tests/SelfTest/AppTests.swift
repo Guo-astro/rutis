@@ -47,13 +47,16 @@ private final class FakeHost: @unchecked Sendable {
     private var session: Peer?
     private var events = false
 
+    let servicesOnly: Bool?
+    init(servicesOnly: Bool? = nil) { self.servicesOnly = servicesOnly }
+
     var offersEvents: Bool {
         get { lock.withLock { events } }
         set { lock.withLock { events = newValue } }
     }
 
     func serve(_ socket: WebSocket) {
-        var options = PeerOptions(endpoint: Endpoint(local: "test", expected: "pad"))
+        var options = PeerOptions(endpoint: Endpoint(local: "test", expected: "pad", declare: ["runtime"], servicesOnly: servicesOnly))
         options.dispatch = { [self] _, method, args in
             try lock.withLock {
                 told.append((method, args.first ?? .undefined))
@@ -94,6 +97,106 @@ final class Lines: @unchecked Sendable {
 }
 
 struct AppTests {
+    func servicesOnlyListenerAcceptsANewSessionAfterAMismatch() async throws {
+        let lines = Lines()
+        let saved = SavedCtx()
+        let echo = Rutis.define(Plugin(name: "echo") { ctx in ctx.provide("hello", Greeting(word: "hi")) })
+        let probe = Rutis.define(Plugin(name: "probe", inject: ["hello"]) { ctx in
+            saved.ctx = ctx
+            lines.add("probe installed")
+        })
+        let listener = RutisApp(plugins: [echo], listen: "ws://127.0.0.1:0/rutis", id: "pad", token: "secret",
+                                servicesOnly: true, log: { lines.add($0) })
+        try await listener.start()
+        let address = try XCTUnwrap(lines.all.compactMap { $0.components(separatedBy: "listening on ").dropFirst().first }.first)
+        let ordinary = RutisApp(plugins: [probe], connect: address, id: "phone", token: "secret", log: { lines.add($0) })
+        try await ordinary.start()
+        let mismatch = "rutis: refused: incompatible (servicesOnly settings differ with "
+        let remedy = ": enable it on both apps with updated SDKs, or use the default for a host)"
+        try await waitFor("both refusal messages") {
+            lines.all.contains(mismatch + "phone" + remedy + "; listening") && lines.all.contains(mismatch + "pad" + remedy + "; stopping")
+        }
+        XCTAssertNil(saved.ctx)
+        await ordinary.stop()
+        let dial = RutisApp(plugins: [probe], connect: address, id: "phone", token: "secret", servicesOnly: true)
+        var first: Rutis.Advanced.Client?
+        for run in 1...2 {
+            try await dial.start()
+            try await waitFor("a consumer for connection \(run)") { lines.all.filter { $0 == "probe installed" }.count == run }
+            let ctx = try XCTUnwrap(saved.ctx)
+            let client = try ctx.use("hello")
+            let reply = try await client.call("say", values: [], as: String.self)
+            XCTAssertEqual(reply, "hi")
+            if let first {
+                do { _ = try await first.call("say", values: [], as: String.self); XCTFail("the previous session's service answered") }
+                catch { }
+            }
+            first = client
+            await dial.stop()
+        }
+        await listener.stop()
+    }
+
+    func servicesOnlyInstallsBeforeTheOfferAndBuffersTheExport() async throws {
+        let host = FakeHost(servicesOnly: true)
+        let listener = try WebSocketListener("ws://127.0.0.1:0/rutis", protocol: "rutis.\(endpointProtocol)", token: "secret",
+                                             identity: { throw ChannelError("no TLS") })
+        let address = try listener.start { host.serve($0) }
+        defer { listener.stop() }
+        let lines = Lines()
+        let watch = Rutis.define(Plugin(name: "watch") { ctx in
+            ctx.effect { lines.add("watch cleaned up") }
+            ctx.on("tick") { () async in }
+        })
+        let echo = Rutis.define(Plugin(name: "echo") { ctx in
+            ctx.provide("hello", Greeting(word: "hi"))
+            lines.add("echo installed")
+        })
+        let local = Rutis.define(Plugin(name: "local", inject: ["hello"]) { ctx in
+            lines.add(try await ctx.use("hello").call("say", values: [], as: String.self))
+            do { try ctx.emit("tick"); XCTFail("dispatch succeeded") }
+            catch let error as RutisError { lines.add(Events.failure(error)) }
+        })
+        let probe = Rutis.define(Plugin(name: "probe", inject: ["z", "a"]) { _ in lines.add("probe installed") })
+        let app = RutisApp(plugins: [watch, local, echo, probe], connect: address, id: "pad", token: "secret",
+                           servicesOnly: true, log: { lines.add($0) })
+        try await app.start()
+        let waiting = "rutis: plugin probe: waiting for a, z"
+        try await waitFor("the local consumer and the missing dependencies") { lines.all.contains(waiting) }
+        XCTAssertEqual(lines.all.filter { !$0.hasPrefix("rutis:") },
+                       ["watch cleaned up", "echo installed", "hi", "BindingError: event tick needs a host that provides events"])
+        XCTAssertTrue(lines.all.contains("rutis: plugin watch: BindingError: event tick needs a host that provides events"))
+        XCTAssertFalse(host.frames.contains { $0.method == "events.on" || $0.method == "services.announce" })
+        let peer = try XCTUnwrap(host.peer)
+        _ = try await peer.call(target: "", method: "link.offers", args: [.data(.object([
+            ("families", .array([.string("services")])), ("version", .int(1)), ("since", .object([("services", .int(1))])),
+        ]))], sync: false)
+        try await waitFor("the buffered export") { host.frames.contains { $0.method == "services.announce" } }
+        let export = try XCTUnwrap(host.frames.first { $0.method == "services.announce" }?.frame)
+        XCTAssertEqual(export["name"]?.string, "hello")
+        guard case let .remoteFunction(say)? = export["service"]?["say"] else { return XCTFail("missing say") }
+        let said = try await say.call([], sync: false)
+        XCTAssertEqual(said.plainJSON, .string("hi"))
+        XCTAssertEqual(lines.all.filter { $0 == waiting }.count, 1)
+        await app.stop()
+    }
+
+    func servicesOnlyRefusesAnOrdinaryGreetingBeforeInstalling() async throws {
+        let host = FakeHost()
+        let listener = try WebSocketListener("ws://127.0.0.1:0/rutis", protocol: "rutis.\(endpointProtocol)", token: "secret",
+                                             identity: { throw ChannelError("no TLS") })
+        let address = try listener.start { host.serve($0) }
+        defer { listener.stop() }
+        let lines = Lines()
+        let plugin = Rutis.define(Plugin(name: "probe") { _ in lines.add("installed") })
+        let app = RutisApp(plugins: [plugin], connect: address, id: "pad", token: "secret", servicesOnly: true, log: { lines.add($0) })
+        try await app.start()
+        try await waitFor("a terminal configuration error") { lines.all.contains { $0.hasSuffix("); stopping") } }
+        XCTAssertTrue(lines.all.contains("rutis: refused: incompatible (servicesOnly settings differ with test: enable it on both apps with updated SDKs, or use the default for a host); stopping"))
+        XCTAssertFalse(lines.all.contains("installed"))
+        await app.stop()
+    }
+
     /// A task (ctx.spawn) that ignores cancellation does not hold an unload
     /// past the shutdown deadline, nor does it get a deadline of its own
     /// after a listener used it up: listeners and tasks share one deadline,
@@ -429,7 +532,8 @@ struct AppTests {
         // `services` alone: nothing installs before rutis offers `events`.
         try await offer(1, ["services"])
         try await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertEqual(lines.all.filter { !$0.hasPrefix("rutis: connected") }, [], "nothing installed before rutis offers events")
+        XCTAssertEqual(lines.all.filter { !$0.hasPrefix("rutis: connected") },
+                       ["rutis: waiting for test to provide events (for two apps, enable servicesOnly on both)"])
         XCTAssertEqual(told("events.on").count, 0)
 
         host.offersEvents = true

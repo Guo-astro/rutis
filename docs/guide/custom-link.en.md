@@ -21,6 +21,10 @@ app business code
 - **`RutisApp`** still installs and unloads plugins, announces services and serves events; it receives no token, certificate or identity.
 - **session** is the SDK's session on the channel; every connection is a new session and keeps no plugin instance or reference from the previous one.
 
+### Calling services between two apps
+
+When two apps connect directly or through a relay, pass `servicesOnly: true` (Swift) or `servicesOnly = true` (Kotlin) to **both** `RutisApp` constructors. The option works with `link`, `connect` and `listen`. After the greeting, each app installs providers and consumers as their required services become available. `connected` describes the session. The device log names missing services. A plugin that needs events uses a host connection with the default settings. [Examples and exact diagnostics](../design-mobile-app-services-2026-11-30.en.md#4-what-developers-see)
+
 ## 2. Minimal example
 
 ### Swift
