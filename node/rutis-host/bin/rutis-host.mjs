@@ -37,8 +37,9 @@ if (args.includes('--channel') && handed) {
 // paths. Leave numbered descriptors handed in by test drivers in place.
 const unix = process.platform !== 'win32'
 const supervise = unix && ['run', 'dev', 'test'].includes(args[0])
-const viaNpx = supervise && env.npm_command === 'exec' && env.npm_lifecycle_event === 'npx'
-const npmGroup = viaNpx && require.resolve(`@arcships/rutis-host-${platform}/bin/npm-signal-group.node`)
+// npm uses the same signal forwarder for exec, run and lifecycle scripts.
+const viaNpm = supervise && env.npm_command && env.npm_lifecycle_event
+const npmGroup = viaNpm && require.resolve(`@arcships/rutis-host-${platform}/bin/npm-signal-group.node`)
 delete env.RUTIS_LAUNCHER_TERM_FD
 let termFd
 if (supervise) {

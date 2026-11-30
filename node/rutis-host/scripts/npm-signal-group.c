@@ -1,4 +1,4 @@
-// npm exec forwards TERM to its child even when both received it from the
+// npm forwards TERM to its script child even when both received it from the
 // foreground group. After the launcher starts the host in that group, move
 // only the waiting Node process. The host keeps its terminal and job control.
 // These are the POSIX pid_t (int on Linux and Darwin) and the Node-API

@@ -17,7 +17,7 @@ use serde_json::json;
 
 /// An npm installation in `dir`: the launcher of this checkout and this
 /// binary as its platform's package.
-fn install(dir: &Path, npx: bool) -> std::path::PathBuf {
+fn install(dir: &Path, npm: bool) -> std::path::PathBuf {
     let modules = dir.join("node_modules/@arcships");
     let launcher = modules.join("rutis-host/bin/rutis-host.mjs");
     std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
@@ -44,7 +44,7 @@ fn install(dir: &Path, npx: bool) -> std::path::PathBuf {
         package.join("bin/rutis-host"),
     )
     .unwrap();
-    if npx {
+    if npm {
         assert!(std::process::Command::new("sh")
             .arg(repo().join("node/rutis-host/scripts/build-signal-group.sh"))
             .arg(package.join("bin/npm-signal-group.node"))
@@ -149,9 +149,15 @@ fn separate_pid_signals_to_host_then_launcher_force_shutdown() {
     stop_during_apply(Entry::Launcher, Target::HostPid, Some(Target::Pid));
 }
 
+#[test]
+fn one_sigterm_to_an_npm_script_group_runs_cleanup_once() {
+    stop_during_apply(Entry::NpmScript, Target::Group, None);
+}
+
 enum Entry {
     Launcher,
     Npx,
+    NpmScript,
 }
 
 enum Target {
@@ -161,10 +167,14 @@ enum Target {
 }
 
 fn stop_during_apply(entry: Entry, first: Target, second: Option<Target>) {
-    let npx = matches!(entry, Entry::Npx);
+    let npm = !matches!(entry, Entry::Launcher);
     let dir = tempfile::tempdir().unwrap();
-    let launcher = install(dir.path(), npx);
-    std::fs::write(dir.path().join("package.json"), r#"{ "type": "module" }"#).unwrap();
+    let launcher = install(dir.path(), npm);
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{ "type": "module", "scripts": { "serve": "rutis-host run" } }"#,
+    )
+    .unwrap();
     let sdk = rutis_host::config::file_url(&repo().join("node/rutis/src/index.mjs"));
     let plugin = format!(
         r#"
@@ -186,8 +196,12 @@ export default definePlugin({{ async apply(ctx, config) {{
         "rows": [{ "id": "probe", "name": "./plugin.mjs", "config": { "release": release, "cleanup": cleanup } }]
     });
     std::fs::write(dir.path().join("rutis.json"), config.to_string()).unwrap();
-    let mut host = if npx {
-        let mut command = vec!["npx", "--offline", "--no-install"];
+    let mut host = if npm {
+        let mut command = if matches!(entry, Entry::NpmScript) {
+            vec!["npm", "--offline"]
+        } else {
+            vec!["npx", "--offline", "--no-install"]
+        };
         let shell_option;
         if !cfg!(target_os = "macos") {
             // dash normally stays between npm and the launcher. Exercise
@@ -198,8 +212,11 @@ export default definePlugin({{ async apply(ctx, config) {{
             shell_option = format!("--script-shell={}", shell.display());
             command.push(&shell_option);
         }
-        command.push("rutis-host");
-        Host::start_through(&command, &["run"], dir.path())
+        if matches!(entry, Entry::NpmScript) {
+            Host::start_through(&command, &["run", "serve"], dir.path())
+        } else {
+            Host::start_through(&command, &["rutis-host", "run"], dir.path())
+        }
     } else {
         Host::start_through(&["node", launcher.to_str().unwrap()], &["run"], dir.path())
     };
