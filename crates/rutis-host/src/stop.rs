@@ -123,6 +123,10 @@ pub struct Signals {
     #[cfg(unix)]
     interrupt: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
+    launcher: Option<tokio::net::UnixStream>,
+    #[cfg(unix)]
+    terms: [usize; 2],
+    #[cfg(unix)]
     terminate: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     hangup: Option<tokio::signal::unix::Signal>,
@@ -141,6 +145,8 @@ impl Signals {
         {
             use tokio::signal::unix::SignalKind;
             Ok(Self {
+                launcher: launcher_pipe().map_err(cannot)?,
+                terms: [0, 0],
                 interrupt: unix_signal(SignalKind::interrupt()).map_err(cannot)?,
                 terminate: unix_signal(SignalKind::terminate()).map_err(cannot)?,
                 hangup: unix_signal(SignalKind::hangup()).map_err(cannot)?,
@@ -161,10 +167,19 @@ impl Signals {
     pub async fn next(&mut self) -> &'static str {
         #[cfg(unix)]
         {
-            tokio::select! {
-                () = recv(&mut self.interrupt) => "SIGINT",
-                () = recv(&mut self.terminate) => "SIGTERM",
-                () = recv(&mut self.hangup) => "SIGHUP",
+            loop {
+                let path = tokio::select! {
+                    () = recv(&mut self.interrupt) => return "SIGINT",
+                    () = recv(&mut self.hangup) => return "SIGHUP",
+                    () = recv(&mut self.terminate) => 0,
+                    () = launcher_term(&mut self.launcher) => 1,
+                };
+                // A group TERM can arrive on both paths, in either order.
+                // A second delivery on the same path is a second stop.
+                self.terms[path] += 1;
+                if self.terms[path] > self.terms[1 - path] {
+                    return "SIGTERM";
+                }
             }
         }
         #[cfg(windows)]
@@ -176,6 +191,48 @@ impl Signals {
             }
         }
     }
+}
+
+// Node passes its socketpair through exec at a numbered descriptor. Take it
+// before starting any runtimes, and keep the descriptor private across exec.
+#[cfg(unix)]
+fn launcher_pipe() -> std::io::Result<Option<tokio::net::UnixStream>> {
+    use std::os::fd::FromRawFd;
+    let Some(value) = std::env::var_os("RUTIS_LAUNCHER_TERM_FD") else {
+        return Ok(None);
+    };
+    std::env::remove_var("RUTIS_LAUNCHER_TERM_FD");
+    let invalid = || std::io::Error::other("invalid launcher descriptor");
+    let fd = value
+        .to_str()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|&fd| fd >= 3)
+        .ok_or_else(invalid)?;
+    // An inherited descriptor has FD_CLOEXEC clear. Descriptors opened by
+    // Rust or Tokio after exec must never be taken over through this hint.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0 {
+        return Err(invalid());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the launcher transferred this inherited descriptor to the host.
+    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    stream.peer_addr()?;
+    stream.set_nonblocking(true)?;
+    tokio::net::UnixStream::from_std(stream).map(Some)
+}
+
+#[cfg(unix)]
+async fn launcher_term(stream: &mut Option<tokio::net::UnixStream>) {
+    use tokio::io::AsyncReadExt;
+    if let Some(socket) = stream {
+        if matches!(socket.read_u8().await, Ok(b'T')) {
+            return;
+        }
+        *stream = None;
+    }
+    std::future::pending().await
 }
 
 /// Listen for `kind`, unless this process was started ignoring it.

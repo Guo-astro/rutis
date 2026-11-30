@@ -518,7 +518,7 @@ Unix 上，`rutis-host` 启动时就被忽略的信号（比如用 `nohup` 启�
 `run` 运行时可以改 `rutis.json`，不用重启宿主（`dev` 用同样的方式重新读 `rutis.dev.json`，见 [用 dev 开发插件](#用-dev-开发插件)）：
 
 - Unix 上给 `rutis-host` 发 SIGUSR1，它重新读一次文件。systemd 里写 `ExecReload=/bin/kill -USR1 $MAINPID`，`systemctl reload` 就会触发。SIGHUP 仍是终止信号（终端关闭时宿主随之停止），不用来重新读配置。
-- 在 Unix 上直接运行 `./node_modules/.bin/rutis-host run` 可取得 npm 启动器的 PID。向该 PID 发 SIGUSR1 可重读配置，发 SIGTERM 可停止。向整个进程组发 SIGTERM 会让宿主收到两次信号，可能提前中止清理并以 2 退出。若进程管理器按进程组停止，请直接启动原生二进制。终端的 Ctrl-C（SIGINT）发给整个进程组。使用 `npx rutis-host run` 时，外层 PID 属于 npm。也可用 `--watch-config` 在文件改动时重读。
+- 在 Unix 上直接运行 `./node_modules/.bin/rutis-host run` 可取得 npm 启动器的 PID。向该 PID 发 SIGUSR1 可重读配置，发 SIGTERM 可停止。单次 SIGTERM 发给启动器 PID 或整个进程组，宿主都会等待清理。清理期间再次发送会让宿主以 2 退出。终端的 Ctrl-C（SIGINT）发给整个进程组。使用 `npx rutis-host run` 时，外层 PID 属于 npm，退出状态还取决于 npm 启动命令所用的 shell。进程管理器要取得宿主退出码时，请使用项目的 `.bin` 入口或原生二进制。也可用 `--watch-config` 在文件改动时重读。
 - 加上 `--watch-config`（默认关闭），文件内容变了就重新读：在内容变化后、连续 500 毫秒不再变化时读一次，内容和上次读到的相同时不读，文件暂时不存在（编辑器先删后建）不算变化。Windows 上没有 SIGUSR1，这是唯一的方式；Kubernetes 更新 ConfigMap 时改的是挂载的文件，也用它。
 
 两种方式走同一个重新读取，全有或全无：

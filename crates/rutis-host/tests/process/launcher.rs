@@ -8,6 +8,7 @@
 //! Unix only: the signals are Unix's.
 #![cfg(unix)]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::common::process::{signal, Host};
@@ -16,7 +17,7 @@ use serde_json::json;
 
 /// An npm installation in `dir`: the launcher of this checkout and this
 /// binary as its platform's package.
-fn install(dir: &Path) -> std::path::PathBuf {
+fn install(dir: &Path, npx: bool) -> std::path::PathBuf {
     let modules = dir.join("node_modules/@arcships");
     let launcher = modules.join("rutis-host/bin/rutis-host.mjs");
     std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
@@ -43,6 +44,17 @@ fn install(dir: &Path) -> std::path::PathBuf {
         package.join("bin/rutis-host"),
     )
     .unwrap();
+    if npx {
+        assert!(std::process::Command::new("sh")
+            .arg(repo().join("node/rutis-host/scripts/build-signal-group.sh"))
+            .arg(package.join("bin/npm-signal-group.node"))
+            .status()
+            .unwrap()
+            .success());
+        let bin = dir.join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink(&launcher, bin.join("rutis-host")).unwrap();
+    }
     launcher
 }
 
@@ -50,7 +62,7 @@ fn install(dir: &Path) -> std::path::PathBuf {
 #[test]
 fn sigusr1_to_the_npm_launcher_reloads_the_configuration() {
     let dir = tempfile::tempdir().unwrap();
-    let launcher = install(dir.path());
+    let launcher = install(dir.path(), false);
     let file = dir.path().join("rutis.json");
     let config = |rows: serde_json::Value| {
         json!({ "id": "launched", "listen": [{ "name": "local", "address": "127.0.0.1:0" }], "rows": rows })
@@ -92,8 +104,53 @@ fn sigusr1_to_the_npm_launcher_reloads_the_configuration() {
 /// guarantee: host/stop-on-signal, host/exit-codes
 #[test]
 fn sigterm_to_the_launcher_during_a_finite_apply_exits_cleanly() {
+    stop_during_apply(Entry::Launcher, Target::Pid, None);
+}
+
+/// guarantee: host/stop-on-signal, host/exit-codes
+#[test]
+fn one_sigterm_to_the_launchers_group_runs_cleanup_once() {
+    stop_during_apply(Entry::Launcher, Target::Group, None);
+}
+
+/// guarantee: host/stop-on-signal, host/exit-codes
+#[test]
+fn a_second_sigterm_to_the_launcher_forces_shutdown() {
+    stop_during_apply(Entry::Launcher, Target::Pid, Some(Target::Pid));
+}
+
+/// guarantee: host/stop-on-signal, host/exit-codes
+#[test]
+fn a_second_group_sigterm_forces_shutdown() {
+    stop_during_apply(Entry::Launcher, Target::Group, Some(Target::Group));
+}
+
+// When npm's shell execs the launcher, npm forwards TERM to that PID
+// even when both received the same group TERM.
+#[test]
+fn one_sigterm_to_the_npx_group_runs_cleanup_once() {
+    stop_during_apply(Entry::Npx, Target::Group, None);
+}
+
+#[test]
+fn sigterm_to_the_group_after_stopping_the_launcher_forces_shutdown() {
+    stop_during_apply(Entry::Launcher, Target::Pid, Some(Target::Group));
+}
+
+enum Entry {
+    Launcher,
+    Npx,
+}
+
+enum Target {
+    Pid,
+    Group,
+}
+
+fn stop_during_apply(entry: Entry, first: Target, second: Option<Target>) {
+    let npx = matches!(entry, Entry::Npx);
     let dir = tempfile::tempdir().unwrap();
-    let launcher = install(dir.path());
+    let launcher = install(dir.path(), npx);
     std::fs::write(dir.path().join("package.json"), r#"{ "type": "module" }"#).unwrap();
     let sdk = rutis_host::config::file_url(&repo().join("node/rutis/src/index.mjs"));
     let plugin = format!(
@@ -116,13 +173,39 @@ export default definePlugin({{ async apply(ctx, config) {{
         "rows": [{ "id": "probe", "name": "./plugin.mjs", "config": { "release": release, "cleanup": cleanup } }]
     });
     std::fs::write(dir.path().join("rutis.json"), config.to_string()).unwrap();
-    let mut host = Host::start_through(&["node", launcher.to_str().unwrap()], &["run"], dir.path());
+    let mut host = if npx {
+        let mut command = vec!["npx", "--offline", "--no-install"];
+        let shell_option;
+        if !cfg!(target_os = "macos") {
+            // dash normally stays between npm and the launcher. Exercise
+            // the topology that actually forwards to the launcher PID.
+            let shell = dir.path().join("exec-shell");
+            std::fs::write(&shell, "#!/bin/sh\nexec /bin/sh -c \"exec $2\"\n").unwrap();
+            std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+            shell_option = format!("--script-shell={}", shell.display());
+            command.push(&shell_option);
+        }
+        command.push("rutis-host");
+        Host::start_through(&command, &["run"], dir.path())
+    } else {
+        Host::start_through(&["node", launcher.to_str().unwrap()], &["run"], dir.path())
+    };
     host.wait_lines(&["entered apply"]);
-    signal(&host, libc::SIGTERM, false);
+    signal(&host, libc::SIGTERM, matches!(first, Target::Group));
     host.wait_line(|line| {
         line.starts_with("rutis-host: SIGTERM: stopping")
             .then_some(())
     });
+    if let Some(second) = second {
+        signal(&host, libc::SIGTERM, matches!(second, Target::Group));
+        let (status, stderr, _) = host.exit();
+        assert_eq!(status.code(), Some(2), "{stderr}");
+        assert!(
+            stderr.contains("SIGTERM: cleanups did not finish"),
+            "{stderr}"
+        );
+        return;
+    }
     std::fs::write(release, "").unwrap();
     let (status, stderr, output) = host.exit();
     assert_eq!(status.code(), Some(0), "{stderr}\n{output:?}");
