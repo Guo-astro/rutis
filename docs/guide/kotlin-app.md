@@ -6,12 +6,14 @@ Android 应用把自己和所在设备的能力（通讯录、通知、设备信
 
 `kotlin/rutis/android-sample` 是一个完整的示例应用（`contacts`、`notify`、`device` 三个插件，`notify` 的配置在 `RutisApp` 里给出，一个开始 / 停止的界面），下文的代码都取自它。
 
+从 0.25.1 起，两个 App 都给 `RutisApp` 传入 `servicesOnly = true`，即可直连或通过中继互调服务。默认模式连接提供事件的宿主。连接状态和模式不匹配诊断见[自定义链路指南](custom-link.md)。
+
 ## 1. 依赖
 
-Android 10（API 29）或更高，JDK 17。Kotlin SDK 不发布到 Maven，从源码引用：把本仓库的 tag `v0.25.0` 取到应用项目旁边，再把应用的 `local.properties`（Android SDK 的位置）复制给它：
+Android 10（API 29）或更高，JDK 17。Kotlin SDK 不发布到 Maven，从源码引用：把本仓库的 tag `v0.25.1` 取到应用项目旁边，再把应用的 `local.properties`（Android SDK 的位置）复制给它：
 
 ```bash
-git clone --depth 1 --branch v0.25.0 https://github.com/arcships/rutis.git ../rutis
+git clone --depth 1 --branch v0.25.1 https://github.com/arcships/rutis.git ../rutis
 cp local.properties ../rutis/kotlin/rutis/
 ```
 

@@ -78,6 +78,10 @@ cargo run -p rutis-bridge --features websocket --example smoke -- \
 
 每晚的 stress 工作流还跑两个浸泡测试（link 反复断开重连、进程反复拉起结束），检查文件描述符、线程数不增长、进程都被回收。
 
+## 0.25.1
+
+统一安装并验证 0.25.1 的发布包。持久化样本沿用 0.25.0，插件 API 3、会话协议 5、配置格式 1 继续适用。[发布说明](releases/0.25.1.md)
+
 ## 0.25.0
 
 0.25 保持 0.23 的会话协议 5、插件 API 3 和 `rutis.json` 的 `format` 1。新增移动 SDK 的 custom-link 公开入口、`sessions.open` 的 `maxMessage`，以及可选的单行卸载预算、事件 mode 目录、托管 timer 和更完整的动态等待诊断；默认行为不变。所有包均为 0.25.0；见[发布说明](releases/0.25.0.md)与[迁移到 0.25](migration-0.25.md)。

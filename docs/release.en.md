@@ -78,6 +78,10 @@ The heartbeat timeout and recovery after an outage are not visible with this com
 
 The nightly stress workflow also runs two soak tests (repeated link disconnect/reconnect and repeated process start/exit) and checks that file descriptor and thread counts do not grow and all processes are reaped.
 
+## 0.25.1
+
+Install and validate the 0.25.1 packages together. The persisted samples match 0.25.0. Plugin API 3, session protocol 5 and configuration format 1 continue to apply. [Release notes](releases/0.25.1.en.md)
+
 ## 0.25.0
 
 0.25 keeps session protocol 5, plugin API 3 and `rutis.json` `format` 1 from 0.23. It adds the mobile SDKs' custom-link public entry, `sessions.open`'s `maxMessage`, and optional per-row unload budgets, an event mode catalog, managed timers and fuller dynamic wait diagnostics; default behavior is unchanged. Every package is 0.25.0; see the [release notes](releases/0.25.0.en.md) and [migrating to 0.25](migration-0.25.en.md).

@@ -6,12 +6,14 @@ iOS、iPadOS 或 macOS 应用可以把它自己和所在设备的能力（健康
 
 插件与 Mac 上的 [Swift 插件](swift-plugin.md) 完全相同：同一个插件定义既可以 `serve` 成二进制，也可以交给应用托管。本文只写不同的部分：把 SDK 加进应用、配置、开始与停止、rutis 一侧、权限、网络。
 
+从 0.25.1 起，两个 App 都给 `RutisApp` 传入 `servicesOnly: true`，即可直连或通过中继互调服务。默认模式连接提供事件的宿主。连接状态和模式不匹配诊断见[自定义链路指南](custom-link.md)。
+
 ## 1. 加入 SDK
 
-在 Xcode 里：File → Add Package Dependencies…，填 `https://github.com/arcships/rutis`，从 `0.25.0` 起，把库 `Rutis` 加到应用的 target。在包里：
+在 Xcode 里：File → Add Package Dependencies…，填 `https://github.com/arcships/rutis`，从 `0.25.1` 起，把库 `Rutis` 加到应用的 target。在包里：
 
 ```swift
-.package(url: "https://github.com/arcships/rutis", from: "0.25.0"),
+.package(url: "https://github.com/arcships/rutis", from: "0.25.1"),
 // target 里：
 .product(name: "Rutis", package: "rutis"),
 ```

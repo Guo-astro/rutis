@@ -6,12 +6,14 @@ An Android application provides its own capabilities and those of its device (co
 
 `kotlin/rutis/android-sample` is a complete sample application (three plugins, `contacts`, `notify` and `device`, `notify`'s configuration given in `RutisApp`, and a screen to start and stop): the code below comes from it.
 
+From 0.25.1, pass `servicesOnly = true` to `RutisApp` on both apps to call services directly or through a relay. The default connects to a host providing events. See the [custom link guide](custom-link.en.md) for connection state and mode mismatch diagnostics.
+
 ## 1. Dependencies
 
-Android 10 (API 29) or later, JDK 17. The Kotlin SDK is not published to Maven; it is used from source: fetch this repository's tag `v0.25.0` next to the application's project, and copy the application's `local.properties` (where the Android SDK is) into it:
+Android 10 (API 29) or later, JDK 17. The Kotlin SDK is not published to Maven; it is used from source: fetch this repository's tag `v0.25.1` next to the application's project, and copy the application's `local.properties` (where the Android SDK is) into it:
 
 ```bash
-git clone --depth 1 --branch v0.25.0 https://github.com/arcships/rutis.git ../rutis
+git clone --depth 1 --branch v0.25.1 https://github.com/arcships/rutis.git ../rutis
 cp local.properties ../rutis/kotlin/rutis/
 ```
 

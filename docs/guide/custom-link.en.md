@@ -147,3 +147,5 @@ The repository's interop tests (`CustomLinkInteropTest`, `CustomLinkInteropTests
 - Kotlin app guide: [kotlin-app.en.md](kotlin-app.en.md)
 - Session protocol: [protocol-session.en.md](../protocol-session.en.md)
 - 0.25 release notes: [0.25.0](../releases/0.25.0.en.md)
+
+- Two-app service calls: [0.25.1 release notes](../releases/0.25.1.en.md)

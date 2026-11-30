@@ -147,3 +147,5 @@ SDK 内部的接收队列有界（64 条）；`send` 的适配器同一时刻只
 - Kotlin 应用指南：[kotlin-app.md](kotlin-app.md)
 - 会话协议：[protocol-session.md](../protocol-session.md)
 - 0.25 发布说明：[0.25.0](../releases/0.25.0.md)
+
+- 双 App 纯服务互调见 [0.25.1 发布说明](../releases/0.25.1.md)
