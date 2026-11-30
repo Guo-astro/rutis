@@ -174,17 +174,24 @@ fn separate_pid_signals_through_npm_force_shutdown() {
     }
 }
 
+#[test]
+fn a_term_to_the_launcher_after_npms_shell_exits_forces_shutdown() {
+    stop_during_apply(Entry::NpxShell, Target::Group, Some(Target::LauncherPid));
+}
+
 #[derive(Clone, Copy)]
 enum Entry {
     Launcher,
     Npx,
     NpmScript,
+    NpxShell,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Target {
     Pid,
     HostPid,
+    LauncherPid,
     Group,
     GroupAfterReload,
 }
@@ -230,11 +237,17 @@ export default definePlugin({{ async apply(ctx, config) {{
             vec!["npx", "--offline", "--no-install"]
         };
         let shell_option;
-        if !cfg!(target_os = "macos") {
-            // dash normally stays between npm and the launcher. Exercise
-            // the topology that actually forwards to the launcher PID.
-            let shell = dir.path().join("exec-shell");
-            std::fs::write(&shell, "#!/bin/sh\nexec /bin/sh -c \"exec $2\"\n").unwrap();
+        if matches!(entry, Entry::NpxShell) || !cfg!(target_os = "macos") {
+            let shell = dir.path().join("script-shell");
+            let script = if matches!(entry, Entry::NpxShell) {
+                // Like dash, the shell remains npm's child and can exit
+                // on group TERM without forwarding it to the launcher.
+                "#!/bin/sh\n./node_modules/.bin/rutis-host run &\necho $! > launcher-pid\nwait \"$!\"\n"
+            } else {
+                // Exercise npm's other topology: its child execs the launcher.
+                "#!/bin/sh\nexec /bin/sh -c \"exec $2\"\n"
+            };
+            std::fs::write(&shell, script).unwrap();
             std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
             shell_option = format!("--script-shell={}", shell.display());
             command.push(&shell_option);
@@ -258,6 +271,13 @@ export default definePlugin({{ async apply(ctx, config) {{
     let send_term = |host: &Host, target: Target| match target {
         Target::Pid => signal(host, libc::SIGTERM, false),
         Target::Group | Target::GroupAfterReload => signal(host, libc::SIGTERM, true),
+        Target::LauncherPid => {
+            let pid = std::fs::read_to_string(dir.path().join("launcher-pid")).unwrap();
+            assert_eq!(
+                unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGTERM) },
+                0
+            );
+        }
         Target::HostPid => assert_eq!(unsafe { libc::kill(native_pid, libc::SIGTERM) }, 0),
     };
     send_term(&host, first);
@@ -268,7 +288,9 @@ export default definePlugin({{ async apply(ctx, config) {{
     if let Some(second) = second {
         send_term(&host, second);
         let (status, stderr, _) = host.exit();
-        assert_eq!(status.code(), Some(2), "{stderr}");
+        if !matches!(entry, Entry::NpxShell) {
+            assert_eq!(status.code(), Some(2), "{stderr}");
+        }
         assert!(
             stderr.contains("SIGTERM: cleanups did not finish"),
             "{first:?} then {second:?}: {stderr}"

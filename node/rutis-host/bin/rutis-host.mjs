@@ -4,6 +4,7 @@
 // projects that have none of their own.
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
+import { Socket } from 'node:net'
 import { constants } from 'node:os'
 import { dirname } from 'node:path'
 
@@ -49,6 +50,7 @@ if (supervise) {
 }
 const shared = unix ? ['SIGINT', 'SIGHUP'] : ['SIGINT', 'SIGBREAK', 'SIGHUP']
 let child
+let npmForwarder
 for (const signal of shared) process.on(signal, () => {})
 if (unix) {
   process.on('SIGUSR1', () => child?.kill('SIGUSR1'))
@@ -60,7 +62,11 @@ if (unix) {
 child = spawn(binary, args, { stdio, env })
 if (npmGroup) {
   // The host keeps the original terminal group. Only the npm forwarder moves.
-  try { require(npmGroup) } catch (error) {
+  try {
+    npmForwarder = require(npmGroup)
+    const notifications = new Socket({ fd: npmForwarder.fd, readable: true, writable: false })
+    notifications.pipe(child.stdio[termFd])
+  } catch (error) {
     child.kill('SIGTERM')
     throw error
   }
@@ -69,6 +75,7 @@ if (supervise) child.stdio[termFd].on('error', error => {
   if (error.code !== 'EPIPE' && error.code !== 'ECONNRESET') throw error
 })
 child.on('exit', (code, signal) => {
+  npmForwarder?.restore()
   if (signal === 'SIGUSR1') {
     // Ended by it (a command that does not read it): Node's own SIGUSR1
     // would open its debugger instead of ending, so end as a shell says.

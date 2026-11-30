@@ -87,8 +87,8 @@ impl Terms {
                     let path = tokio::select! {
                         () = super::recv(&mut self.host) => Path::Host,
                         delivered = read_term(&mut self.launcher) => {
-                            if !delivered { continue; }
-                            if matches!(self.state, State::SkipLauncherCopy) {
+                            let Some(byte) = delivered else { continue };
+                            if byte == b'F' && matches!(self.state, State::SkipLauncherCopy) {
                                 self.state = State::Listen;
                                 continue;
                             }
@@ -178,14 +178,14 @@ fn launcher_pipe() -> std::io::Result<Option<tokio::net::UnixStream>> {
     tokio::net::UnixStream::from_std(stream).map(Some)
 }
 
-async fn read_term(stream: &mut Option<UnixStream>) -> bool {
+async fn read_term(stream: &mut Option<UnixStream>) -> Option<u8> {
     use tokio::io::AsyncReadExt;
     if let Some(socket) = stream {
-        if matches!(socket.read_u8().await, Ok(b'T')) {
-            return true;
+        if let Ok(byte @ (b'T' | b'F')) = socket.read_u8().await {
+            return Some(byte);
         }
         *stream = None;
-        return false;
+        return None;
     }
     std::future::pending().await
 }
