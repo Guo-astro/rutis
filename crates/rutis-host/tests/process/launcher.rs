@@ -137,6 +137,18 @@ fn sigterm_to_the_group_after_stopping_the_launcher_forces_shutdown() {
     stop_during_apply(Entry::Launcher, Target::Pid, Some(Target::Group));
 }
 
+/// guarantee: host/stop-on-signal, host/exit-codes
+#[test]
+fn separate_pid_signals_to_launcher_then_host_force_shutdown() {
+    stop_during_apply(Entry::Launcher, Target::Pid, Some(Target::HostPid));
+}
+
+/// guarantee: host/stop-on-signal, host/exit-codes
+#[test]
+fn separate_pid_signals_to_host_then_launcher_force_shutdown() {
+    stop_during_apply(Entry::Launcher, Target::HostPid, Some(Target::Pid));
+}
+
 enum Entry {
     Launcher,
     Npx,
@@ -144,6 +156,7 @@ enum Entry {
 
 enum Target {
     Pid,
+    HostPid,
     Group,
 }
 
@@ -160,7 +173,7 @@ import {{ existsSync, appendFileSync }} from 'node:fs'
 import {{ setTimeout }} from 'node:timers/promises'
 export default definePlugin({{ async apply(ctx, config) {{
     ctx.effect(() => appendFileSync(config.cleanup, 'cleaned\n'))
-    console.log('entered apply')
+    console.log('entered apply; host pid ' + process.ppid)
     while (!existsSync(config.release)) await setTimeout(10)
 }} }})
 "#
@@ -190,14 +203,22 @@ export default definePlugin({{ async apply(ctx, config) {{
     } else {
         Host::start_through(&["node", launcher.to_str().unwrap()], &["run"], dir.path())
     };
-    host.wait_lines(&["entered apply"]);
-    signal(&host, libc::SIGTERM, matches!(first, Target::Group));
+    let native_pid = host.wait_line(|line| {
+        let (_, pid) = line.split_once("entered apply; host pid ")?;
+        pid.trim().parse::<i32>().ok()
+    });
+    let send_term = |host: &Host, target: Target| match target {
+        Target::Pid => signal(host, libc::SIGTERM, false),
+        Target::Group => signal(host, libc::SIGTERM, true),
+        Target::HostPid => assert_eq!(unsafe { libc::kill(native_pid, libc::SIGTERM) }, 0),
+    };
+    send_term(&host, first);
     host.wait_line(|line| {
         line.starts_with("rutis-host: SIGTERM: stopping")
             .then_some(())
     });
     if let Some(second) = second {
-        signal(&host, libc::SIGTERM, matches!(second, Target::Group));
+        send_term(&host, second);
         let (status, stderr, _) = host.exit();
         assert_eq!(status.code(), Some(2), "{stderr}");
         assert!(
