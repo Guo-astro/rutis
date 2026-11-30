@@ -6,12 +6,14 @@ An iOS, iPadOS or macOS app can offer what it and its device can do (health data
 
 The plugins are the same as [Swift plugins](swift-plugin.en.md) for Mac binaries: the same definition can be served as a binary or hosted by an app. This guide covers what differs: adding the SDK to an app, configuration, starting and stopping, the rutis side, permissions, and the network.
 
+From 0.25.1, pass `servicesOnly: true` to `RutisApp` on both apps to call services directly or through a relay. The default connects to a host providing events. See the [custom link guide](custom-link.en.md) for connection state and mode mismatch diagnostics.
+
 ## 1. Add the SDK
 
-In Xcode: File → Add Package Dependencies…, `https://github.com/arcships/rutis`, from `0.25.0`, and add the library `Rutis` to the app target. In a package:
+In Xcode: File → Add Package Dependencies…, `https://github.com/arcships/rutis`, from `0.25.1`, and add the library `Rutis` to the app target. In a package:
 
 ```swift
-.package(url: "https://github.com/arcships/rutis", from: "0.25.0"),
+.package(url: "https://github.com/arcships/rutis", from: "0.25.1"),
 // in the target:
 .product(name: "Rutis", package: "rutis"),
 ```
