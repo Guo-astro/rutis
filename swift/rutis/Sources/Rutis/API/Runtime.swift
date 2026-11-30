@@ -401,10 +401,11 @@ final class Runtime: @unchecked Sendable {
     /// while it offers none; and the version of its offers.
     var servicesOffer: Int?
     var farOffers = 0
-    /// Whether rutis offered `events`: it serves this side a runtime
-    /// session (`host`, `service`, `events` and `rows` come together), and
-    /// an app's own plugins install only from then on.
-    var hosting = false
+    let servicesOnly: Bool
+    /// App plugins can install after a matched services-only greeting or the host's first events offer.
+    private var canInstall: Bool
+    private var waitingForEventsFrom: String?
+    private var missingServices: [String: [String]] = [:]
     /// The services rutis announced to this side, by name: the newest
     /// version it said of each, nil methods once withdrawn (kept so that an
     /// older announcement arriving later does not bring it back).
@@ -416,7 +417,9 @@ final class Runtime: @unchecked Sendable {
     private var outbox: [() -> Void] = []
     private let sendLock = Lock()
 
-    init(_ definitions: [Rutis.Definition], project: String, settings: Events.Settings = Events.Settings(), shelf: Shelf? = nil) {
+    init(_ definitions: [Rutis.Definition], project: String, settings: Events.Settings = Events.Settings(), shelf: Shelf? = nil, servicesOnly: Bool = false) {
+        self.servicesOnly = servicesOnly
+        canInstall = servicesOnly
         self.settings = settings
         self.shelf = shelf
         var byName: [String: Rutis.Definition] = [:]
@@ -667,12 +670,13 @@ final class Runtime: @unchecked Sendable {
         farOffers = version
         let families = offers["families"]?.arrayValue?.compactMap(\.stringValue) ?? []
         let offer = families.contains("services") ? (offers["since"]?["services"]?.int64Value.map(Int.init) ?? 0) : nil
-        if families.contains("events"), !hosting {
-            hosting = true
+        if families.contains("events"), !canInstall {
+            canInstall = true
             reconcile()
         }
         if offer != servicesOffer {
             servicesOffer = offer
+            if offer != nil, !canInstall { reconcile() }
             if offer != nil {
                 for (id, service) in shared.sorted(by: { $0.value.version < $1.value.version }) { announce(id, service) }
             }
@@ -714,16 +718,14 @@ final class Runtime: @unchecked Sendable {
         services[name].map { !$0.unloading } == true || far[name]?.methods != nil || hosts[name] != nil
     }
 
-    /// Installs an app's own plugins once rutis greeted: offers `services`
-    /// (rutis's services come to this side), then, once rutis offers
-    /// `events` (the families its plugins call are there then), each
-    /// plugin, in order, with its configuration, once every service it
-    /// injects is there. A far end that never offers `events` serves no
-    /// runtime session: the plugins have nothing to install into and do not
-    /// install.
+    /// Offers services after greeting and installs eligible plugins as their dependencies become available.
     func install(_ plugins: [(definition: Rutis.Definition, config: Value)]) {
         guard let session else { return }
-        lock.withLock { own = plugins }
+        let peer = session.farGreeting
+        lock.withLock {
+            own = plugins
+            if let peer, peer.capabilities.contains("runtime"), !peer.capabilities.contains("node") { waitingForEventsFrom = peer.endpoint }
+        }
         _ = try? session.send(target: "", method: "link.offers", args: [linkOffers()], sync: false)
         reconcile()
     }
@@ -745,10 +747,11 @@ final class Runtime: @unchecked Sendable {
             return true
         }) else { return }
         while true {
+            var messages: [String] = []
             let next: (Rutis.Definition, Value, Bool)? = lock.withLock {
                 if !closing {
                     for (definition, config) in own {
-                        let ready = hosting && definition.inject.allSatisfy(available)
+                        let ready = canInstall && definition.inject.allSatisfy(available)
                         switch ownStates[definition.name] ?? .waiting {
                         case .waiting where ready:
                             return (definition, config, true)
@@ -761,9 +764,11 @@ final class Runtime: @unchecked Sendable {
                         }
                     }
                 }
+                if !closing { messages = waitDiagnostics() }
                 settling = false
                 return nil
             }
+            messages.forEach(settings.log)
             guard let (definition, config, loading) = next else { return }
             let name = definition.name
             if loading {
@@ -783,6 +788,25 @@ final class Runtime: @unchecked Sendable {
                 lock.withLock { ownStates[name] = .waiting }
             }
         }
+    }
+
+    /// Called under lock after the ready plugins have settled.
+    private func waitDiagnostics() -> [String] {
+        if !servicesOnly {
+            guard !canInstall, servicesOffer != nil, let peer = waitingForEventsFrom else { return [] }
+            waitingForEventsFrom = nil
+            return ["rutis: waiting for \(peer) to provide events (for two apps, enable servicesOnly on both)"]
+        }
+        var messages: [String] = []
+        for (definition, _) in own {
+            let missing = Set(definition.inject.filter { !available($0) }).sorted()
+            if missing.isEmpty {
+                missingServices.removeValue(forKey: definition.name)
+            } else if missingServices.updateValue(missing, forKey: definition.name) != missing {
+                messages.append("rutis: plugin \(definition.name): waiting for \(missing.joined(separator: ", "))")
+            }
+        }
+        return messages
     }
 
     /// A failure of a plugin's registration: fails the row's load, or is
