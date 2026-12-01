@@ -143,7 +143,13 @@ struct AppTests {
             try await waitFor("the last installed plugin") { lines.all.contains("installed beta") && lines.all.contains("installed alpha") }
             try await waitFor("the worker") { lines.all.contains("worker started") }
             await app.stop()
+            try XCTUnwrap(first.ctx).effect { }
+            XCTAssertTrue(lines.all.contains("rutis: row first is not active: cleanup is not registered"))
             stopReturned.signal()
+            if slow {
+                // On expiry cancellation is queued. It must wake the worker on its own.
+                try await waitFor("cancellation to wake the skipped row") { lines.all.contains("worker cancelled") }
+            }
             pulse.yield(())
             pulse.finish()
             try await waitFor("the worker to exit") { lines.all.contains("worker cancelled") || lines.all.contains("worker ended") }
@@ -153,8 +159,6 @@ struct AppTests {
             }
             XCTAssertTrue(lines.all.contains("worker cancelled"))
             XCTAssertFalse(lines.all.contains("worker received signal"))
-            try XCTUnwrap(first.ctx).effect { }
-            XCTAssertTrue(lines.all.contains("rutis: row first is not active: cleanup is not registered"))
             try await waitFor("the closed connection") { host.peer?.error != nil }
             let timeout = "rutis: gave up the cleanups of row alpha and those after it: they did not finish within 1s"
             XCTAssertEqual(lines.all.contains(timeout), slow, "\(lines.all)")

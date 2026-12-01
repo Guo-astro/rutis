@@ -10,7 +10,7 @@ Two Swift cleanups of 620 ms finished after 1.28–1.31 s with a 0.9 s shutdown 
 
 ## Decisions and rules
 
-1. Time Swift session cleanup once, using a monotonic clock from the start of disposal. Visit rows latest first. On expiry, retire the remaining rows, remove their registrations, cancel their listeners and spawned tasks, discard pending effects and close the connection. An effect already running may finish later. Kotlin already shares this budget. Per-row timeouts multiply shutdown latency.
+1. Time Swift session cleanup once, using a monotonic clock from the start of disposal. Visit rows latest first. On expiry, retire the remaining rows, remove their registrations, enqueue cancellation of their listeners and spawned tasks, discard pending effects and close the connection. An effect already running may finish later. Kotlin already shares this budget. Per-row timeouts multiply shutdown latency.
 2. Support the existing paths and call signatures of `connect::SpawnPlugin` and `languages::{node,python,go,swift,bun}::launcher` (one function per language). Keep runtime discovery and CLI configuration implementation-specific. A new factory would make existing hosts migrate.
 3. Support the documented Kotlin author APIs and the interfaces referenced by KSP output and the separate testing SDK. Keep the JVM and Android ABI dumps complete. Leave the current visibility of implementation classes such as `internal.Counter` and `internal.Queue` intact. Hiding them during this change would break external source.
 4. Keep the Rust wait methods and error classifications. Await the handle for submitted work, call `running(limit)` to assert startup, or subscribe with `watch()` when a provider may arrive later. Dim uses the startup assertion in a test and a state subscription to detect session termination. Neither path needs an extra error category.
@@ -19,7 +19,7 @@ Two Swift cleanups of 620 ms finished after 1.28–1.31 s with a 0.9 s shutdown 
 
 ## What developers see
 
-- **App owners.** With a one-second budget and the cleanups of `beta` then `alpha` taking 0.6 s each, Swift can report the following line for the second row. The App closes the connection. An already-running effect may finish later. For a listener bound to port 41000, Swift's log callback receives `rutis: listening on ws://127.0.0.1:41000/rutis`; Kotlin's callback receives `listening on ws://127.0.0.1:41000/rutis`. Pass the URL to the peer.
+- **App owners.** With a one-second budget and the cleanups of `beta` then `alpha` taking 0.6 s each, Swift can report the following line for the second row. The App closes the connection. When `stop()` returns, the rows can no longer register work. Cancellation handlers, object destructors and an already-running effect can finish later. For a listener bound to port 41000, Swift's log callback receives `rutis: listening on ws://127.0.0.1:41000/rutis`; Kotlin's callback receives `listening on ws://127.0.0.1:41000/rutis`. Pass the URL to the peer.
 
   ```text
   rutis: gave up the cleanups of row alpha and those after it: they did not finish within 1s

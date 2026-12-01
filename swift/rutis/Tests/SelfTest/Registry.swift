@@ -92,6 +92,8 @@ nonisolated(unsafe) private let everywhere: [(String, () async throws -> Void)] 
     ("ErrorGraphTests.testAnAggregateKeepsItsChildrenInOrder", { ErrorGraphTests().testAnAggregateKeepsItsChildrenInOrder() }),
     ("LifetimeTests.aClosedChannelLeavesItsDescriptorsNumberAlone", { try LifetimeTests().aClosedChannelLeavesItsDescriptorsNumberAlone() }),
     ("LifetimeTests.queuedListenerInvocationsOutliveTheRuntime", { try await LifetimeTests().queuedListenerInvocationsOutliveTheRuntime() }),
+    ("UnloadOrderTests.expiryReleasesARegistrationWhoseDeinitWithdrawsTheService", { try await UnloadOrderTests().expiryReleasesARegistrationWhoseDeinitWithdrawsTheService() }),
+    ("UnloadOrderTests.expiryReturnsWhileConcurrentCancellationHandlersWaitForStop", { try await UnloadOrderTests().expiryReturnsWhileConcurrentCancellationHandlersWaitForStop() }),
     ("UnloadOrderTests.aCleanupRegisteredAfterProvideReadsIt", { try await UnloadOrderTests().aCleanupRegisteredAfterProvideReadsIt() }),
     ("UnloadOrderTests.anotherRowLosesItWhenTheUnloadStarts", { try await UnloadOrderTests().anotherRowLosesItWhenTheUnloadStarts() }),
     ("UnloadOrderTests.aCleanupRegisteringOneIsRefused", { try await UnloadOrderTests().aCleanupRegisteringOneIsRefused() }),

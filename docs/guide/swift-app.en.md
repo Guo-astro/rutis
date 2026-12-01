@@ -149,7 +149,7 @@ await rutis.stop()        // withdraws the services, every plugin cleans up, lat
 | `token` | The shared token of the access point. Keep it in the Keychain, not in the app's code |
 | `peer` | Optional: the `id` of the rutis to accept; another one is refused |
 | `trust` | Optional: CA certificates (`SecCertificate`) trusted besides the system's, for a certificate of your own CA |
-| `shutdownTimeout` | Seconds shared by all plugin cleanups on session shutdown (10). At expiry, the App cancels remaining listeners and spawned tasks and skips effects that have yet to start. An effect already running may finish after `stop()` returns. |
+| `shutdownTimeout` | Seconds shared by all plugin cleanups on session shutdown (10). At expiry, the App retires the remaining rows, requests cancellation of their listeners and spawned tasks, and skips effects that have yet to start. Cancellation handlers, object destructors and effects already running may finish after `stop()` returns. |
 | `log` | Where the connection's and the plugins' lines go (stderr by default; for example `{ logger.info("\($0)") }`) |
 
 - `start()` returns once dialing has started; what retrying cannot fix (an invalid id or address) it throws. From then on it stays connected by itself: a connection that fails or drops is tried again (from 0.5 s, doubling up to 30 s); a refused token every 30 s. Calling `start()` when started does nothing.

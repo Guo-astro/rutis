@@ -10,7 +10,7 @@ Swift 两个各耗时 620 ms 的清理，在 0.9 秒的停机预算下耗时 1.2
 
 ## 决策与规则
 
-1. Swift 从开始清理会话起用单调时钟计一次时，按装载逆序清理。到期时卸下剩余行，移除它们的注册，取消监听任务和 `ctx.spawn` 任务，丢弃尚未开始的 effect，再关闭连接。正在执行的 effect 可以稍后完成。Kotlin 已共用这段预算。逐行重新计时会把停机时间成倍拉长。
+1. Swift 从开始清理会话起用单调时钟计一次时，按装载逆序清理。到期时卸下剩余行，移除它们的注册，提交监听任务和 `ctx.spawn` 任务的取消请求，丢弃尚未开始的 effect，再关闭连接。正在执行的 effect 可以稍后完成。Kotlin 已共用这段预算。逐行重新计时会把停机时间成倍拉长。
 2. 承诺现有 `connect::SpawnPlugin` 与 `languages::{node,python,go,swift,bun}::launcher`（每种语言一个函数）的路径和调用签名。运行时发现和 CLI 配置留给宿主实现。另建工厂会让旧宿主迁移。
 3. 支持已记录的 Kotlin 作者 API，以及 KSP 生成代码、独立测试 SDK 实际依赖的接口。完整保留 JVM 和 Android 的 ABI 清单。`internal.Counter`、`internal.Queue` 等实现类维持目前可见性；此时隐藏会影响外部源码。
 4. Rust 保留现有等待方法和错误分类。等已提交的工作用句柄本身，确认插件已启动用 `running(limit)`，等待未来出现的提供者用 `watch()`。Dim 在测试里断言启动，在会话结束时订阅状态。这两条路径均能用现有接口表达。
@@ -19,7 +19,7 @@ Swift 两个各耗时 620 ms 的清理，在 0.9 秒的停机预算下耗时 1.2
 
 ## 开发者看到什么（What developers see）
 
-- **App 持有者。** 预算 1 秒，先后清理 beta、alpha 各需 0.6 秒时，Swift 可为第二行输出下列诊断并关闭连接。已经执行的 effect 可能稍后完成。监听绑定到 41000 端口时，Swift 日志回调收到 `rutis: listening on ws://127.0.0.1:41000/rutis`，Kotlin 回调收到 `listening on ws://127.0.0.1:41000/rutis`。将其中的 URL 交给对端。
+- **App 持有者。** 预算 1 秒，先后清理 beta、alpha 各需 0.6 秒时，Swift 可为第二行输出下列诊断并关闭连接。`stop()` 返回时，这些行已无法注册新的工作。取消回调、对象析构和已开始的 effect 都可以稍后完成。监听绑定到 41000 端口时，Swift 日志回调收到 `rutis: listening on ws://127.0.0.1:41000/rutis`，Kotlin 回调收到 `listening on ws://127.0.0.1:41000/rutis`。将其中的 URL 交给对端。
 
   ```text
   rutis: gave up the cleanups of row alpha and those after it: they did not finish within 1s

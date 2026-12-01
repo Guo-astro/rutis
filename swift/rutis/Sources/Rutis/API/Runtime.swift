@@ -966,29 +966,35 @@ final class Runtime: @unchecked Sendable {
 
     /// The connection is closing. Release registrations and cancel work for
     /// every remaining row, including rows whose unload stack never started.
-    private func cancelRemainingRows() async {
-        let remaining = lock.withLock {
-            let remaining = Array(rows.values)
-            for row in remaining {
+    private func cancelRemainingRows() {
+        var tasks: [Task<Void, Never>] = []
+        let discarded = lock.withLock {
+            // Keep the old tables alive across unlock. Dropping the last reference
+            // to a plugin object can run a deinit that withdraws a service.
+            let callbacks = rows.values.map { ($0.steps, $0.pending) }
+            let discarded = Transferred((callbacks, rows, byID, services, shared, slots, handles))
+            for row in rows.values {
                 row.unloading = true
-                row.steps.removeAll()
-                row.pending.removeAll()
+                tasks.append(contentsOf: row.beginCancellation())
+                row.steps = []
+                row.pending = []
             }
-            rows.removeAll()
-            byID.removeAll()
-            services.removeAll()
-            shared.removeAll()
-            slots.removeAll()
-            handles.removeAll()
-            return remaining
+            rows = [:]
+            byID = [:]
+            services = [:]
+            shared = [:]
+            slots = [:]
+            handles = [:]
+            return discarded
         }
-        // Task.cancel() sets the flag and then runs arbitrary onCancel handlers
-        // synchronously. A handler may itself wait for App.stop() to return.
-        let tasks = remaining.flatMap { $0.beginCancellation() }.filter { !$0.isCancelled }
-        for task in tasks {
+        // The deadline has passed. cancel() runs user handlers synchronously;
+        // even the next free worker may be waiting for stop() to return.
+        for task in tasks where !task.isCancelled {
             DispatchQueue.global().async { task.cancel() }
         }
-        while tasks.contains(where: { !$0.isCancelled }) { await Task.yield() }
+        DispatchQueue.global().async { [discarded = consume discarded] in
+            withExtendedLifetime(discarded) {}
+        }
     }
 
     /// Unloads every row, latest first. Whether every cleanup finished
@@ -1008,7 +1014,7 @@ final class Runtime: @unchecked Sendable {
         for row in ordered.reversed() {
             if let deadline, let seconds {
                 if DispatchTime.now() < deadline, await startUnload(row.key).wait(until: deadline) { continue }
-                await cancelRemainingRows()
+                cancelRemainingRows()
                 settings.log("rutis: gave up the cleanups of row \(row.name) and those after it: they did not finish within \(Events.seconds(seconds))s")
                 return false
             }
