@@ -69,6 +69,8 @@ build_id + CodeSiteId -> package / symbol / file / line
 
 宿主快照最多得到不透明 ID；产品用户接口、普通插件 API 和跨进程消息都不能得到 source map。
 
+source map 必须显式开启：宿主调用 `CtxHost::enable_source_map()` 后，动态 listener site 才保留 `file/line/column`；未开启时动态 site 为 `unknown`，不保存源文件路径。`CtxHost::observability_sites()` 始终返回核心 site 的符号名（如 `event.dispatch.admission`、`service.call.lookup`），开启后附带动 site 的文件和行列。
+
 ### D4：观测 key 只能使用固定字段
 
 内部聚合 key 为：
@@ -147,7 +149,7 @@ listener 注册时取得 `CodeSiteId` 并存进内部 entry；dispatch 只复制
 - **承诺**：未启用 `observability` 的构建不含观测字段和调用点。用 feature-off 编译、符号/反汇编检查和现有事件/运行时基准验证。
 - **承诺**：feature 开启但 mode=`off` 不创建观测分配、task、锁竞争或持久化文件；`close_memory` 与 `close_cpu` 必须通过。
 - **参考值（2026-12-01，基线 a311eeac，Linux，宿主机高负载时改用空闲核 `taskset -c 10`，同进程 7 轮交替，20 万次 `serial`）**：feature-off 为 -1.3% 到 +0.7%（0 listener 的 -7.3% 属于噪声）；feature 开启但 mode=`off` 为 -1.9% 到 +0.8%，在 1% 内。空 dispatch 在检查 metrics 之前返回，非空 dispatch 每个只检查一次；serial/bail/parallel/waterfall 的 listener 调用按 off/metrics 单态化。
-- **参考值**：`metrics` 和 `sampled` 的额外 ns/op、分配和内存成本尚未测量，必须单独报告，不伪装成零成本；跨进程延迟只作参考。
+- **参考值**：`metrics` 和 `sampled` 的额外成本由 `cargo bench -p rutis --features observability --bench observability` 输出（mode `off` / `metrics` 同进程对照），stress workflow 每晚跑一次，不设跨机器硬门槛。`close_memory` / `close_cpu` 也在 stress 中用 feature-on 构建跑。跨进程延迟只作参考。
 
 测试不得用跨机器的绝对 ns 数值作门槛。性能测试和 allocator 测试按现有独占进程规则运行。
 
@@ -163,7 +165,7 @@ listener 注册时取得 `CodeSiteId` 并存进内部 entry；dispatch 只复制
 
 ### 4.2 宿主持有者
 
-启用 `observability` feature 后，宿主用 `Ctx::root_with_instrument_mode` 或 `Ctx::root_with_sink_and_instrument_mode` 在创建 root 时设置 mode，并用 `CtxHost::observability_snapshot()` 读取快照；`CtxHost::instrument_mode()` 返回该 root 的固定 mode，`CtxHost::observability_sites()` 在受控环境把动态 `CodeSiteId` 解释成源文件/行/列。类型在 `rutis::host::observability` 下。快照包含固定枚举、计数、活跃 listener 数、固定桶、`sampled` 下的有界内部样本和不透明 site ID；不包含事件内容、调用参数、返回值、用户标识、文件路径或原始错误。
+启用 `observability` feature 后，宿主用 `Ctx::root_with_instrument_mode` 或 `Ctx::root_with_sink_and_instrument_mode` 在创建 root 时设置 mode，并用 `CtxHost::observability_snapshot()` 读取快照；`CtxHost::instrument_mode()` 返回该 root 的固定 mode；`CtxHost::enable_source_map()` 显式开启源文件保留，`CtxHost::observability_sites()` 在受控环境返回核心 site 名称和已开启的动态 `CodeSiteId -> file/line/column`。类型在 `rutis::host::observability` 下。快照包含固定枚举、计数、活跃 listener 数、固定桶、`sampled` 下的有界内部样本和不透明 site ID；不包含事件内容、调用参数、返回值、用户标识、文件路径或原始错误。
 
 第一版的固定上限：每个 root 512 个 `(operation, phase, site)` 聚合 key，256 个动态 listener 注册 site，`sampled` 64 条内部样本。超过上限的记录丢弃或归入 `unknown`，不会增长。
 
@@ -193,7 +195,7 @@ listener 注册时取得 `CodeSiteId` 并存进内部 entry；dispatch 只复制
 2. **聚合后端**：已完成。固定容量 counter/active gauge/fixed-bucket histogram、root shared state 和 host-only snapshot；`off`/`metrics`/`sampled` 语义测试已覆盖。
 3. **事件边界**：第一版完成 `emit` admission、selection 和 listener；listener 注册时保存 site。`QueueWait` 和 `parallel`/`serial`/`waterfall` 的 admission 尚未接入。
 4. **服务和生命周期边界**：第一版完成 lookup、apply、cleanup；`Invoke` 尚未接入。错误、panic、取消映射为固定 outcome。
-5. **site/source map**：第一版完成核心 site 和 Rust listener 注册位置映射，动态 site 上限 256；`CtxHost::observability_sites()` 提供受控环境下的 `CodeSiteId -> file/line/column` 解释。独立 source map 工具和稳定业务 site 尚未实现。
+5. **site/source map**：第一版完成核心 site 和 Rust listener 注册位置映射，动态 site 上限 256；`CtxHost::enable_source_map()` 显式开启后，`CtxHost::observability_sites()` 返回核心 site 名称和动态 `CodeSiteId -> file/line/column`。独立 source map 工具和稳定业务 site 尚未实现。
 6. **性能和隐私验收**：已补 feature-off 编译检查、snapshot 禁词测试、CI 中的 feature-on 测试，以及同进程 A/B 参考测量；mode=off 实测在 1% 内（-1.9% 到 +0.8%）。分配/CPU、无网络/无文件、`metrics` 基准和更多真实 workload 仍需补齐。
 7. **文档和后续导出**：中英文设计稿已补；Prometheus/JSON、跨进程 trace、稳定业务 site 和产品告警另开设计。
 

@@ -58,6 +58,12 @@ impl Shared {
     pub(crate) fn metrics(&self) -> Option<&crate::observability::Metrics> {
         self.instrument.metrics()
     }
+
+    #[cfg(feature = "observability")]
+    #[inline]
+    pub(crate) fn source_map_enabled(&self) -> bool {
+        self.instrument.source_map_enabled()
+    }
 }
 
 pub(crate) struct CtxInner {
@@ -1516,8 +1522,17 @@ impl crate::host::CtxHost for Ctx {
     }
 
     #[cfg(feature = "observability")]
+    fn enable_source_map(&self) {
+        self.0.shared.instrument.enable_source_map();
+    }
+
+    #[cfg(feature = "observability")]
     fn observability_sites(&self) -> Vec<crate::observability::SiteRecord> {
-        crate::observability::sites()
+        let mut sites = crate::observability::sites();
+        if !self.0.shared.source_map_enabled() {
+            sites.retain(|site| site.file.is_none());
+        }
+        sites
     }
 
     fn root_view(&self) -> Option<FiberView> {

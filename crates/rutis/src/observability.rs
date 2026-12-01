@@ -5,7 +5,7 @@
 //! not start a task, open a socket, or write a file.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -153,6 +153,20 @@ pub(crate) const SITE_SERVICE_LOOKUP: CodeSiteId = CodeSiteId::from_raw(3);
 pub(crate) const SITE_FIBER_APPLY: CodeSiteId = CodeSiteId::from_raw(4);
 pub(crate) const SITE_FIBER_CLEANUP: CodeSiteId = CodeSiteId::from_raw(5);
 pub(crate) const SITE_REMOTE_LISTENER: u32 = 6;
+
+/// The symbolic name of every core site, in id order. Core sites resolve
+/// without a source map: they name framework boundaries, not plugin files.
+pub(crate) const CORE_SITES: [(&str, CodeSiteId); 6] = [
+    ("event.dispatch.admission", SITE_EVENT_ADMISSION),
+    ("event.dispatch.selection", SITE_EVENT_SELECTION),
+    ("service.call.lookup", SITE_SERVICE_LOOKUP),
+    ("fiber.lifecycle.apply", SITE_FIBER_APPLY),
+    ("fiber.lifecycle.cleanup", SITE_FIBER_CLEANUP),
+    (
+        "event.dispatch.remote_listener",
+        CodeSiteId::from_raw(SITE_REMOTE_LISTENER),
+    ),
+];
 
 /// Dynamic sites set the high bit pattern; the low 28 bits are the source
 /// location hash. This keeps them apart from the core sites above and makes
@@ -486,13 +500,29 @@ fn bucket(ns: u64) -> usize {
 pub(crate) struct Instrumentation {
     mode: InstrumentMode,
     metrics: Option<Arc<Metrics>>,
+    /// Source file paths are retained only after the host explicitly asks for
+    /// the source map. Metrics alone keep opaque ids.
+    source_map: AtomicBool,
 }
 
 impl Instrumentation {
     pub(crate) fn new(mode: InstrumentMode) -> Self {
         let metrics = (mode != InstrumentMode::Off)
             .then(|| Arc::new(Metrics::new(mode == InstrumentMode::Sampled)));
-        Self { mode, metrics }
+        Self {
+            mode,
+            metrics,
+            source_map: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn enable_source_map(&self) {
+        self.source_map.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn source_map_enabled(&self) -> bool {
+        self.source_map.load(Ordering::Acquire)
     }
 
     pub(crate) fn mode(&self) -> InstrumentMode {
@@ -570,26 +600,42 @@ pub struct TimingSample {
 #[non_exhaustive]
 pub struct SiteRecord {
     pub code_site: CodeSiteId,
-    pub file: &'static str,
+    /// The framework boundary for a core site, or `event.dispatch.listener`
+    /// for a dynamic registration site.
+    pub name: &'static str,
+    /// The source file for a dynamic site; `None` for a core site.
+    pub file: Option<&'static str>,
     pub line: u32,
     pub column: u32,
 }
 
-/// The dynamic registration sites this process has seen, sorted by id.
+/// Every core site, then the dynamic registration sites this process has
+/// seen, sorted by id.
 pub(crate) fn sites() -> Vec<SiteRecord> {
-    let map = SITES.get_or_init(|| Mutex::new(SiteMap::default()));
-    let mut sites: Vec<SiteRecord> = map
-        .lock()
-        .unwrap()
-        .seen
+    let mut sites: Vec<SiteRecord> = CORE_SITES
         .iter()
-        .map(|(&(file, line, column), &id)| SiteRecord {
-            code_site: CodeSiteId::from_raw(id),
-            file,
-            line,
-            column,
+        .map(|(name, code_site)| SiteRecord {
+            code_site: *code_site,
+            name,
+            file: None,
+            line: 0,
+            column: 0,
         })
         .collect();
+    let map = SITES.get_or_init(|| Mutex::new(SiteMap::default()));
+    sites.extend(
+        map.lock()
+            .unwrap()
+            .seen
+            .iter()
+            .map(|(&(file, line, column), &id)| SiteRecord {
+                code_site: CodeSiteId::from_raw(id),
+                name: "event.dispatch.listener",
+                file: Some(file),
+                line,
+                column,
+            }),
+    );
     sites.sort_by_key(|site| site.code_site.value());
     sites
 }

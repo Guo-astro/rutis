@@ -68,6 +68,8 @@ build_id + CodeSiteId -> package / symbol / file / line
 
 The host snapshot may contain an opaque ID at most; the product-user interface, ordinary plugin API, and wire messages cannot obtain the source map.
 
+The source map must be enabled explicitly: after the host calls `CtxHost::enable_source_map()`, dynamic listener sites retain `file/line/column`; without it, dynamic sites are `unknown` and no source path is stored. `CtxHost::observability_sites()` always returns the symbolic names of core sites (for example `event.dispatch.admission` and `service.call.lookup`), and, once enabled, the dynamic site locations.
+
 ### D4: metric keys contain only fixed fields
 
 The internal aggregate key is:
@@ -146,7 +148,7 @@ Performance numbers follow the quality standard and are labelled as “guarantee
 - **Guarantee:** a build without `observability` contains no observability fields or call sites. Verify with feature-off compilation, symbol/disassembly checks, and existing event/runtime benchmarks.
 - **Guarantee:** feature enabled with mode=`off` creates no observability allocation, task, lock contention, or persistent file; `close_memory` and `close_cpu` must pass.
 - **Reference value (2026-12-01, baseline a311eeac, Linux, an idle `taskset -c 10` because the host was heavily loaded, 7 alternating same-process rounds, 200k `serial` calls):** feature-off is -1.3% to +0.7% (the -7.3% at zero listeners is noise); feature enabled with mode=`off` is -1.9% to +0.8%, within 1%. An empty dispatch returns before the metrics check, and a non-empty dispatch checks once; serial/bail/parallel/waterfall listener calls are monomorphized for off/metrics.
-- **Reference value:** `metrics` and `sampled` overhead has not been measured yet and must be reported separately; never present it as zero cost. Cross-process latency is reference-only.
+- **Reference value:** `metrics` and `sampled` overhead is printed by `cargo bench -p rutis --features observability --bench observability` (mode `off` and `metrics` in one process); the stress workflow runs it nightly without a cross-machine hard gate. `close_memory` and `close_cpu` also run there with the feature enabled. Cross-process latency is reference-only.
 
 Tests must not gate on absolute nanoseconds across machines. Performance and allocator tests follow the existing exclusive-process rules.
 
@@ -162,7 +164,7 @@ Tests must not gate on absolute nanoseconds across machines. Performance and all
 
 ### 4.2 Host owners
 
-With the `observability` feature enabled, the host sets the mode when creating a root with `Ctx::root_with_instrument_mode` or `Ctx::root_with_sink_and_instrument_mode`, and reads a snapshot with `CtxHost::observability_snapshot()`; `CtxHost::instrument_mode()` returns the root's fixed mode, and `CtxHost::observability_sites()` resolves dynamic `CodeSiteId` values to source file/line/column in a controlled environment. The types live under `rutis::host::observability`. The snapshot contains fixed enums, counts, the active-listener gauge, fixed buckets, bounded internal samples under `sampled`, and opaque site IDs; it contains no event content, call arguments, results, user identifiers, file paths, or raw errors.
+With the `observability` feature enabled, the host sets the mode when creating a root with `Ctx::root_with_instrument_mode` or `Ctx::root_with_sink_and_instrument_mode`, and reads a snapshot with `CtxHost::observability_snapshot()`; `CtxHost::instrument_mode()` returns the root's fixed mode; `CtxHost::enable_source_map()` opts into source-file retention, and `CtxHost::observability_sites()` then returns core site names plus dynamic `CodeSiteId -> file/line/column`. The types live under `rutis::host::observability`. The snapshot contains fixed enums, counts, the active-listener gauge, fixed buckets, bounded internal samples under `sampled`, and opaque site IDs; it contains no event content, call arguments, results, user identifiers, file paths, or raw errors.
 
 The first version has fixed limits: 512 `(operation, phase, site)` aggregate keys per root, 256 dynamic listener registration sites, and 64 internal `sampled` records. Records beyond a limit are dropped or mapped to `unknown`; nothing grows.
 
@@ -192,7 +194,7 @@ Product users have no observability API and cannot see operation, phase, `CodeSi
 2. **Aggregate backend:** done. Fixed-capacity counters/active gauge/fixed-bucket histograms, root shared state, and a host-only snapshot; `off`/`metrics`/`sampled` semantics are covered by tests.
 3. **Event boundaries:** the first version covers `emit` admission, selection, and listeners; a site is stored at listener registration. `QueueWait` and admission for `parallel`/`serial`/`waterfall` are not wired yet.
 4. **Service and lifecycle boundaries:** the first version covers lookup, apply, and cleanup; `Invoke` is not wired yet. Errors, panic, and cancellation map to fixed outcomes.
-5. **Sites/source map:** the first version covers core sites and Rust listener registration sites, with 256 dynamic sites; `CtxHost::observability_sites()` resolves `CodeSiteId -> file/line/column` in a controlled environment. A standalone source-map tool and stable business sites are not implemented.
+5. **Sites/source map:** the first version covers core sites and Rust listener registration sites, with 256 dynamic sites; after `CtxHost::enable_source_map()`, `CtxHost::observability_sites()` returns core site names and dynamic `CodeSiteId -> file/line/column`. A standalone source-map tool and stable business sites are not implemented.
 6. **Performance and privacy acceptance:** feature-off build checks, snapshot deny-list tests, a CI feature-on test, and a same-process A/B reference measurement are in place; mode=off measured within 1% (-1.9% to +0.8%). Allocation/CPU, no-network/no-file, `metrics` benchmarks, and more real workloads still need work.
 7. **Documentation and later exporters:** both design documents are updated; Prometheus/JSON, cross-process tracing, stable business sites, and product alerts need separate designs.
 

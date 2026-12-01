@@ -46,7 +46,11 @@ impl DynPlugin for WithCleanup {
 }
 
 fn root(mode: InstrumentMode) -> Ctx {
-    Ctx::root_with_instrument_mode(tokio::runtime::Handle::current(), mode)
+    let root = Ctx::root_with_instrument_mode(tokio::runtime::Handle::current(), mode);
+    if mode != InstrumentMode::Off {
+        root.enable_source_map();
+    }
+    root
 }
 
 fn row(
@@ -140,6 +144,45 @@ async fn metrics_records_emit_admission() {
     let admission =
         row(&snapshot, OperationId::EventDispatch, Phase::Admission).expect("an admission row");
     assert!(admission.ok >= 1, "{admission:?}");
+}
+
+#[tokio::test]
+async fn metrics_records_every_dispatch_mode() {
+    let root = root(InstrumentMode::Metrics);
+    let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    let _sync = root
+        .on_sync::<Ping>(|_, _| Ok(None))
+        .expect("register a sync listener");
+    // `bail` is synchronous: run it before the async listener exists.
+    root.bail(Ping(4)).expect("bail");
+
+    let listener_notify = notify.clone();
+    let _async = root
+        .on::<Ping>(move |_, _| {
+            let notify = listener_notify.clone();
+            async move {
+                notify.notify_one();
+                Ok(None)
+            }
+        })
+        .expect("register an async listener");
+
+    let notified = notify.notified();
+    root.emit(Ping(1)).expect("emit");
+    notified.await;
+    tokio::task::yield_now().await;
+    root.parallel(Ping(2)).await.expect("parallel");
+    root.serial(Ping(3)).await.expect("serial");
+    root.waterfall(Ping(5)).await.expect("waterfall");
+
+    let snapshot = root.observability_snapshot();
+    let ok: u64 = snapshot
+        .rows
+        .iter()
+        .filter(|row| row.operation == OperationId::EventDispatch && row.phase == Phase::Listener)
+        .map(|row| row.ok)
+        .sum();
+    assert!(ok >= 5, "{snapshot:?}");
 }
 
 #[tokio::test]
@@ -244,8 +287,32 @@ async fn site_map_matches_the_snapshot_id() {
         .iter()
         .find(|site| site.code_site == listener.code_site)
         .expect("the listener site in the source map");
-    assert!(site.file.ends_with("observability.rs"), "{site:?}");
+    let file = site.file.expect("a dynamic site has a file");
+    assert!(file.ends_with("observability.rs"), "{site:?}");
     assert!(site.line > 0, "{site:?}");
+    for row in &snapshot.rows {
+        assert!(
+            sites.iter().any(|site| site.code_site == row.code_site),
+            "unresolved row: {row:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn source_map_is_opt_in() {
+    let root =
+        Ctx::root_with_instrument_mode(tokio::runtime::Handle::current(), InstrumentMode::Metrics);
+    let _listener = root
+        .on::<Ping>(|_, _| async { Ok(None) })
+        .expect("register a listener");
+    root.serial(Ping(1)).await.expect("dispatch");
+
+    let snapshot = root.observability_snapshot();
+    let listener =
+        row(&snapshot, OperationId::EventDispatch, Phase::Listener).expect("a listener row");
+    assert_eq!(listener.code_site.value(), 0, "{listener:?}");
+    let sites = root.observability_sites();
+    assert!(sites.iter().all(|site| site.file.is_none()), "{sites:?}");
 }
 
 #[tokio::test]

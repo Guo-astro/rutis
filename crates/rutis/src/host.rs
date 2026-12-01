@@ -113,6 +113,13 @@ pub trait CtxHost: sealed::Sealed {
     #[cfg(feature = "observability")]
     fn observability_snapshot(&self) -> observability::ObservabilitySnapshot;
 
+    /// Enables source-file retention for this root tree. Without it, dynamic
+    /// listener sites stay opaque and no source path is stored. Call it before
+    /// registering listeners; earlier ones keep `unknown` sites. Call it only
+    /// in a controlled build or operations environment.
+    #[cfg(feature = "observability")]
+    fn enable_source_map(&self);
+
     /// The source locations behind dynamic [`CodeSiteId`](observability::CodeSiteId)
     /// values seen by this process. This is the source-map side of the
     /// feature: keep it in a controlled build or operations environment and

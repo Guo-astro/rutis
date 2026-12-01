@@ -51,3 +51,8 @@ harness = false
 [[bench]]
 name = "runtime"
 harness = false
+
+[[bench]]
+name = "observability"
+harness = false
+required-features = ["observability"]

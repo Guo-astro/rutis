@@ -341,7 +341,7 @@ impl<'c, E: Event> Listen<'c, E> {
 
 #[cfg(feature = "observability")]
 fn site_id(ctx: &Ctx, location: &'static std::panic::Location<'static>) -> u32 {
-    if ctx.shared().metrics().is_none() {
+    if !ctx.shared().source_map_enabled() {
         return 0;
     }
     crate::observability::site_for(location).value()
