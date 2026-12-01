@@ -4,7 +4,7 @@
 
 Write [rutis](https://github.com/arcships/rutis) plugins in Kotlin. The SDK (`kotlin/rutis`, Maven coordinates `io.github.arcships:rutis`, `io.github.arcships:rutis-ksp` and the testing tool `io.github.arcships:rutis-testing`, released with the rutis train) is a Kotlin Multiplatform library with two targets: **android**, for Android applications that host plugins (phase K-P2), and **jvm**, which runs the same code on the desktop: the conformance tests and the test entry `Rutis.serve`. Design: [docs/design-android-runtime-2026-10-12.md](../docs/design-android-runtime-2026-10-12.md).
 
-Status: phase K-P2. Plugins, services, values, errors and unified events work on both targets and pass the same conformance suites as the other runtimes; an application connects to rutis with `RutisApp` (dialing out and listening over WebSocket), tested on an Android emulator (the R8 release build included). Published to Maven Central from 0.15.
+Status: phase K-P2. Plugins, services, values, errors and unified events work on both targets and pass the same conformance suites as the other runtimes; an application connects to rutis with `RutisApp` (dialing out and listening over WebSocket), tested on an Android emulator (the R8 release build included). For 0.25.1, use the tagged Gradle source build below.
 
 ```kotlin
 import arcships.rutis.*
@@ -35,7 +35,7 @@ val weather = Rutis.define<Config>(
 }
 ```
 
-The SDK is not published to Maven; it is used from source: fetch this repository's tag (`git clone --depth 1 --branch v<version> https://github.com/arcships/rutis.git ../rutis`) and add `includeBuild("../rutis/kotlin/rutis")` to `settings.gradle.kts` (an Android application also lets it find the Android SDK, see [kotlin-app](../docs/guide/kotlin-app.en.md#1-dependencies)). The build applies the serialization plugin and the processor, which generates the method tables of `@RutisService` classes and the proxies of `@RutisClient` interfaces at compile time (no method is found by reflection at run time; the AAR ships the R8 rules that keep them):
+To use the SDK from source, fetch this repository's tag (`git clone --depth 1 --branch v<version> https://github.com/arcships/rutis.git ../rutis`) and add `includeBuild("../rutis/kotlin/rutis")` to `settings.gradle.kts` (an Android application also lets it find the Android SDK, see [kotlin-app](../docs/guide/kotlin-app.en.md#1-dependencies)). The build applies the serialization plugin and the processor, which generates the method tables of `@RutisService` classes and the proxies of `@RutisClient` interfaces at compile time (no method is found by reflection at run time; the AAR ships the R8 rules that keep them):
 
 ```kotlin
 plugins {

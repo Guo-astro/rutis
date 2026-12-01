@@ -80,6 +80,26 @@ cargo run -p rutis-bridge --features websocket --example smoke -- \
 
 每晚的 stress 工作流还跑两个浸泡测试（link 反复断开重连、进程反复拉起结束），检查文件描述符、线程数不增长、进程都被回收。
 
+## 进入 1.0 RC 的条件
+
+基线为已发布的 `v0.25.1`（`83e1a9b4`）。两端显式启用 `servicesOnly` 的正式 SDK 已通过直连、中继与 Go 对照，桌面和模拟器各 6/6。Kotlin 使用该 tag 的 Gradle composite build，Maven Central 上传因缺少凭据跳过。[正式发布](https://github.com/arcships/rutis/releases/tag/v0.25.1) · [移动端签收](https://github.com/arcships/rutis/issues/1474#issuecomment-7289053516)
+
+| 兼容面 | RC 决策需要的证据 |
+| --- | --- |
+| 插件 API 3 | 用候选运行时装载上一版 SDK 的插件，验证公开导入名、服务调用、事件分发和卸载。不兼容的改动要提高插件 API 版本并提供迁移说明。 |
+| 会话协议 5 | 双向运行现有跨版本用例。兼容的对端协商可选能力；协议不兼容时，错误指出需要升级的一端。 |
+| 配置 format 1 | 读取已归档的配置样本并核对拒绝信息。改变原有字段含义时，提高 format 并给出迁移示例。 |
+| Rust 嵌入和移动 SDK | 保留已承诺的入口与调用签名，对照公开 API 快照。分别验证带事件的默认宿主模式和两端显式启用的纯服务模式，发布说明列出两端最低版本。 |
+| Rust dylib | 记录宿主 SDK 标识、目标平台和编译器工具链。插件使用匹配的 SDK bundle 构建；SDK 标识变化时重新构建。 |
+
+以 0.25.1 的调用方源码为固定输入，只替换 rutis 依赖后编译并运行。覆盖 TypeScript 插件对生成服务类型的调用、Rust 宿主的 launcher 和 `view.running(limit)`、Swift/Kotlin 默认宿主接入和双方显式启用的 `servicesOnly`。新增版本的样例另存。[TS 和 Rust 调用方](../examples/marked-services/tests/v0.25.1/) · [Swift 调用方](../swift/rutis/Tests/SelfTest/Callers/v0.25.1/AppCaller.swift) · [Kotlin 调用方](../kotlin/rutis/compatibility/v0.25.1/AppCaller.kt)
+
+需要替换公开 API 时，写明旧用法、替代用法和首次提供替代用法的版本。弃用期间验证两种写法，记录计划移除版本，并在移除前发布迁移说明。
+
+下游证据应包含 Dim 从干净环境升级锁文件后的 Rust 宿主、生成类型和真实插件。移动端用同一 SDK 提交先跑 Kotlin/JVM 与 Swift/macOS，再跑 Android Emulator 与 iOS Simulator，正式 tag 或包可用后复验。记录实际走通的 Kotlin 安装方式。走 Maven 发布时，用干净 Android 工程从 Central 解析 SDK、KSP 和测试库；现有 Gradle composite build 从 tag 引入源码。[Dim 升级](https://github.com/arcships/dim/pull/2392) · [RCP 验收](https://github.com/arcships/rutis-network/issues/44)
+
+在 [RC 跟踪](https://github.com/arcships/rutis/issues/1475)中记录五种角色从发布包试用的结果、剩余兼容例外，以及维护者是否进入 RC 的决定。
+
 ## 0.25.1
 
 统一安装并验证 0.25.1 的发布包。持久化样本沿用 0.25.0，插件 API 3、会话协议 5、配置格式 1 继续适用。[发布说明](releases/0.25.1.md)

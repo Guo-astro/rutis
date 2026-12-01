@@ -80,6 +80,26 @@ The heartbeat timeout and recovery after an outage are not visible with this com
 
 The nightly stress workflow also runs two soak tests (repeated link disconnect/reconnect and repeated process start/exit) and checks that file descriptor and thread counts do not grow and all processes are reaped.
 
+## Entry criteria for a 1.0 release candidate
+
+The published baseline is `v0.25.1` (`83e1a9b4`). The tagged SDKs passed all six desktop and all six simulator cases for direct and relayed service calls with both apps opting into `servicesOnly`, including the Go comparisons. Kotlin used a Gradle composite build from that tag. The Maven Central upload was skipped because its credentials were missing. [Release](https://github.com/arcships/rutis/releases/tag/v0.25.1) · [Mobile acceptance](https://github.com/arcships/rutis/issues/1474#issuecomment-7289053516)
+
+| Compatibility surface | Evidence to attach to the RC decision |
+| --- | --- |
+| Plugin API 3 | Load a previous SDK’s plugin under the candidate runtime. Check public SDK imports, service calls, event dispatch and unload. An incompatible change needs a plugin API revision and migration instructions. |
+| Session protocol 5 | Run the existing cross-version cases in both directions. A compatible peer negotiates optional capabilities. A protocol mismatch identifies the side to upgrade. |
+| Configuration format 1 | Read the archived fixtures, including refusals. A meaning change requires a format revision and a migration example. |
+| Rust embedding and mobile SDKs | Preserve the supported entry points and call signatures and compare public API snapshots. Verify the default event-host mode and two apps explicitly opting into services-only mode. Publish the minimum versions for both ends. |
+| Rust dylibs | Record the host’s SDK identity, target and toolchain. Build the plugin with the matching SDK bundle. An SDK identity change requires a rebuild. |
+
+Keep the 0.25.1 caller sources fixed and compile and run them with only their rutis dependencies upgraded. Cover a TypeScript plugin consuming generated service types, Rust host launchers and `view.running(limit)`, and Swift/Kotlin apps using the default host mode or explicitly enabling `servicesOnly` at both ends. Add separate fixtures for later versions. [TS and Rust callers](../examples/marked-services/tests/v0.25.1/) · [Swift caller](../swift/rutis/Tests/SelfTest/Callers/v0.25.1/AppCaller.swift) · [Kotlin caller](../kotlin/rutis/compatibility/v0.25.1/AppCaller.kt)
+
+For a public API that needs replacement, document the old call, its replacement and the first release providing it. Test both during the deprecation period. Record the intended removal release and publish a migration before removal.
+
+Attach a clean lockfile upgrade from Dim with its Rust host, generated types and real plugins. For mobile, attach Kotlin/JVM and Swift/macOS results, then Android Emulator and iOS Simulator results from the same SDK revision. Repeat from the published tag or packages. Record the Kotlin installation path actually exercised. A Maven release needs a clean Android consumer resolving the SDK, KSP and test library from Central. The existing Gradle composite build consumes the tagged source. [Dim upgrade](https://github.com/arcships/dim/pull/2392) · [RCP acceptance](https://github.com/arcships/rutis-network/issues/44)
+
+Record the five-role published-package trial, remaining compatibility exceptions and the maintainer decision in the [RC tracker](https://github.com/arcships/rutis/issues/1475).
+
 ## 0.25.1
 
 Install and validate the 0.25.1 packages together. The persisted samples match 0.25.0. Plugin API 3, session protocol 5 and configuration format 1 continue to apply. [Release notes](releases/0.25.1.en.md)
