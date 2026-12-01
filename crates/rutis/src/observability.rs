@@ -165,9 +165,31 @@ const DYNAMIC_SITE_MASK: u32 = 0x0fff_ffff;
 /// [`CodeSiteId::UNKNOWN`] so a dynamic plugin cannot grow the registry.
 const MAX_DYNAMIC_SITES: usize = 256;
 
+type LocationKey = (&'static str, u32, u32);
+
+#[derive(Default)]
 struct SiteMap {
-    seen: HashMap<(&'static str, u32, u32), u32>,
-    ids: HashMap<u32, (&'static str, u32, u32)>,
+    seen: HashMap<LocationKey, u32>,
+    ids: HashMap<u32, LocationKey>,
+}
+
+impl SiteMap {
+    fn intern(&mut self, key: LocationKey, id: u32) -> CodeSiteId {
+        if let Some(&id) = self.seen.get(&key) {
+            return CodeSiteId::from_raw(id);
+        }
+        if self.seen.len() >= MAX_DYNAMIC_SITES {
+            return CodeSiteId::UNKNOWN;
+        }
+        if self.ids.contains_key(&id) {
+            // Two source locations hash to the same 28 bits: keep the first
+            // and report the second as unknown rather than merging counts.
+            return CodeSiteId::UNKNOWN;
+        }
+        self.seen.insert(key, id);
+        self.ids.insert(id, key);
+        CodeSiteId::from_raw(id)
+    }
 }
 
 /// The registration sites of this process: cold-path only.
@@ -175,29 +197,9 @@ static SITES: OnceLock<Mutex<SiteMap>> = OnceLock::new();
 
 /// The opaque site of a listener registration.
 pub(crate) fn site_for(location: &'static std::panic::Location<'static>) -> CodeSiteId {
-    let map = SITES.get_or_init(|| {
-        Mutex::new(SiteMap {
-            seen: HashMap::new(),
-            ids: HashMap::new(),
-        })
-    });
-    let mut map = map.lock().unwrap();
+    let map = SITES.get_or_init(|| Mutex::new(SiteMap::default()));
     let key = (location.file(), location.line(), location.column());
-    if let Some(&id) = map.seen.get(&key) {
-        return CodeSiteId::from_raw(id);
-    }
-    if map.seen.len() >= MAX_DYNAMIC_SITES {
-        return CodeSiteId::UNKNOWN;
-    }
-    let id = location_id(location);
-    if map.ids.contains_key(&id) {
-        // Two source locations hash to the same 28 bits: keep the first and
-        // report the second as unknown rather than merging their counts.
-        return CodeSiteId::UNKNOWN;
-    }
-    map.seen.insert(key, id);
-    map.ids.insert(id, key);
-    CodeSiteId::from_raw(id)
+    map.lock().unwrap().intern(key, location_id(location))
 }
 
 /// A deterministic 28-bit hash of a source location. FNV-1a over the file
@@ -221,6 +223,8 @@ fn location_id(location: &std::panic::Location<'_>) -> u32 {
 /// A power of two, so probing uses a mask. 512 slots bound one root's distinct
 /// `(operation, phase, site)` keys when metrics are enabled.
 const SLOT_COUNT: usize = 512;
+/// A bounded linear probe. If a key cannot find an empty slot within this
+/// distance, the observation is dropped; the table never grows or blocks.
 const PROBE_LIMIT: usize = 64;
 const MAX_SAMPLES: usize = 64;
 
@@ -308,7 +312,10 @@ impl Metrics {
                 outcome,
                 elapsed_ns: ns,
             };
-            if let Ok(mut samples) = self.samples.lock() {
+            // Best-effort: never wait for the sample ring while the call we
+            // are timing is still on its way out. A contended write drops the
+            // sample instead of distorting the latency it would record.
+            if let Ok(mut samples) = self.samples.try_lock() {
                 if samples.len() == MAX_SAMPLES {
                     samples.pop_front();
                 }
@@ -545,6 +552,39 @@ pub struct TimingSample {
     pub elapsed_ns: u64,
 }
 
+/// The source location behind one dynamic [`CodeSiteId`].
+///
+/// This is the source-map side of the feature: it is host-only and belongs in
+/// a controlled build or operations environment. Do not send it to product
+/// users, plugin APIs, or cross-process messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SiteRecord {
+    pub code_site: CodeSiteId,
+    pub file: &'static str,
+    pub line: u32,
+    pub column: u32,
+}
+
+/// The dynamic registration sites this process has seen, sorted by id.
+pub(crate) fn sites() -> Vec<SiteRecord> {
+    let map = SITES.get_or_init(|| Mutex::new(SiteMap::default()));
+    let mut sites: Vec<SiteRecord> = map
+        .lock()
+        .unwrap()
+        .seen
+        .iter()
+        .map(|(&(file, line, column), &id)| SiteRecord {
+            code_site: CodeSiteId::from_raw(id),
+            file,
+            line,
+            column,
+        })
+        .collect();
+    sites.sort_by_key(|site| site.code_site.value());
+    sites
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,6 +592,46 @@ mod tests {
     #[track_caller]
     fn id_here() -> u32 {
         location_id(std::panic::Location::caller())
+    }
+
+    #[test]
+    fn sites_are_bounded_and_collisions_become_unknown() {
+        let mut map = SiteMap::default();
+        let first = map.intern(("a.rs", 1, 1), DYNAMIC_SITE_BASE | 1);
+        assert_eq!(first.value(), DYNAMIC_SITE_BASE | 1);
+        assert_eq!(map.intern(("a.rs", 1, 1), DYNAMIC_SITE_BASE | 1), first);
+        assert_eq!(
+            map.intern(("b.rs", 2, 2), DYNAMIC_SITE_BASE | 1),
+            CodeSiteId::UNKNOWN
+        );
+        for index in 1..MAX_DYNAMIC_SITES as u32 {
+            assert_ne!(
+                map.intern(("cap.rs", index, 0), DYNAMIC_SITE_BASE | (index + 1)),
+                CodeSiteId::UNKNOWN
+            );
+        }
+        assert_eq!(
+            map.intern(("cap.rs", 999, 0), DYNAMIC_SITE_BASE | 0xffff),
+            CodeSiteId::UNKNOWN
+        );
+    }
+
+    #[test]
+    fn the_aggregate_table_is_bounded() {
+        let metrics = Metrics::new(false);
+        for site in 1..=600u32 {
+            metrics.observe(
+                OperationId::EventDispatch,
+                Phase::Listener,
+                CodeSiteId::from_raw(site),
+                OutcomeCode::Ok,
+                Duration::from_nanos(1),
+            );
+        }
+        let snapshot = metrics.snapshot(InstrumentMode::Metrics);
+        assert!(snapshot.rows.len() <= SLOT_COUNT);
+        assert!(!snapshot.rows.is_empty());
+        assert!(snapshot.rows.iter().map(|row| row.ok).sum::<u64>() <= 600);
     }
 
     #[test]

@@ -1518,6 +1518,11 @@ impl crate::host::CtxHost for Ctx {
         self.0.shared.instrument.snapshot()
     }
 
+    #[cfg(feature = "observability")]
+    fn observability_sites(&self) -> Vec<crate::observability::SiteRecord> {
+        crate::observability::sites()
+    }
+
     fn root_view(&self) -> Option<FiberView> {
         let mut current = self.clone();
         while let Some(parent) = current.0.parent.clone() {

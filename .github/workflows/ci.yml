@@ -961,6 +961,7 @@ jobs:
           cargo check -p rutis-loader --features swift --all-targets
           cargo check -p rutis --all-targets
           cargo check -p rutis --features observability --all-targets
+          cargo check -p rutis-host --features observability --all-targets
 
       # The test targets compile without the language features: which
       # runtimes a test run uses is RUTIS_TEST_RUNTIMES, not a feature

@@ -124,7 +124,7 @@ Each boundary uses fixed-capacity counters, gauges, and histograms. No span, str
 | `metrics` | yes | yes | yes, fixed buckets | no | no |
 | `sampled` | yes | yes | yes, fixed buckets | yes, fixed capacity | no |
 
-Bucket boundaries and the sample limit are fixed in the API; users cannot create them dynamically. An invalid mode is rejected by the configuration adapter rather than silently downgraded.
+Bucket boundaries and the sample limit are fixed in the API; users cannot create them dynamically. A `sampled` write is non-blocking: under contention the sample is dropped rather than blocking or delaying the call being measured. An invalid mode is rejected by the configuration adapter rather than silently downgraded.
 
 ### 3.3 Code-site lifetime
 
@@ -145,7 +145,7 @@ Performance numbers follow the quality standard and are labelled as “guarantee
 
 - **Guarantee:** a build without `observability` contains no observability fields or call sites. Verify with feature-off compilation, symbol/disassembly checks, and existing event/runtime benchmarks.
 - **Guarantee:** feature enabled with mode=`off` creates no observability allocation, task, lock contention, or persistent file; `close_memory` and `close_cpu` must pass.
-- **Reference value (2026-12-01, baseline a311eeac, Linux, `taskset -c 2`, 7 alternating same-process rounds, 200k `serial` calls):** feature-off is -1.5% to -0.2% versus the baseline, within noise; feature enabled with mode=`off` is +1.7% to +2.4%, **missing the 1% acceptance target**. The first version therefore does not promise “mode=off within 1%”; the planned off/metrics dual entry points remain a follow-up.
+- **Reference value (2026-12-01, baseline a311eeac, Linux, `taskset -c 2`, 7 alternating same-process rounds, 200k `serial` calls):** feature-off is within noise versus the baseline (-1.5% to +1.9%); feature enabled with mode=`off` is +2.5% on the 64-listener `serial` path, **still missing the 1% acceptance target** (the zero-listener short path is noisier and is not a standalone conclusion). The first version therefore does not promise “mode=off within 1%”; compile-time off/metrics entry points now cover serial/bail/parallel/waterfall listener calls, and the remaining cost comes from the runtime mode field and dispatch entry points. A more complete build split is still needed.
 - **Reference value:** `metrics` and `sampled` overhead has not been measured yet and must be reported separately; never present it as zero cost. Cross-process latency is reference-only.
 
 Tests must not gate on absolute nanoseconds across machines. Performance and allocator tests follow the existing exclusive-process rules.
@@ -162,7 +162,7 @@ Tests must not gate on absolute nanoseconds across machines. Performance and all
 
 ### 4.2 Host owners
 
-With the `observability` feature enabled, the host sets the mode when creating a root with `Ctx::root_with_instrument_mode` or `Ctx::root_with_sink_and_instrument_mode`, and reads a snapshot with `CtxHost::observability_snapshot()`; `CtxHost::instrument_mode()` returns the root's fixed mode. The types live under `rutis::host::observability`. The snapshot contains fixed enums, counts, the active-listener gauge, fixed buckets, bounded internal samples under `sampled`, and opaque site IDs; it contains no event content, call arguments, results, user identifiers, file paths, or raw errors.
+With the `observability` feature enabled, the host sets the mode when creating a root with `Ctx::root_with_instrument_mode` or `Ctx::root_with_sink_and_instrument_mode`, and reads a snapshot with `CtxHost::observability_snapshot()`; `CtxHost::instrument_mode()` returns the root's fixed mode, and `CtxHost::observability_sites()` resolves dynamic `CodeSiteId` values to source file/line/column in a controlled environment. The types live under `rutis::host::observability`. The snapshot contains fixed enums, counts, the active-listener gauge, fixed buckets, bounded internal samples under `sampled`, and opaque site IDs; it contains no event content, call arguments, results, user identifiers, file paths, or raw errors.
 
 The first version has fixed limits: 512 `(operation, phase, site)` aggregate keys per root, 256 dynamic listener registration sites, and 64 internal `sampled` records. Records beyond a limit are dropped or mapped to `unknown`; nothing grows.
 
@@ -192,8 +192,8 @@ Product users have no observability API and cannot see operation, phase, `CodeSi
 2. **Aggregate backend:** done. Fixed-capacity counters/active gauge/fixed-bucket histograms, root shared state, and a host-only snapshot; `off`/`metrics`/`sampled` semantics are covered by tests.
 3. **Event boundaries:** the first version covers `emit` admission, selection, and listeners; a site is stored at listener registration. `QueueWait` and admission for `parallel`/`serial`/`waterfall` are not wired yet.
 4. **Service and lifecycle boundaries:** the first version covers lookup, apply, and cleanup; `Invoke` is not wired yet. Errors, panic, and cancellation map to fixed outcomes.
-5. **Sites/source map:** the first version covers core sites and Rust listener registration sites, with 256 dynamic sites. Source-map tooling and stable business sites are not implemented.
-6. **Performance and privacy acceptance:** feature-off build checks, snapshot deny-list tests, a CI feature-on test, and one same-process A/B reference measurement are in place; mode=off measured +2.4%, above the 1% target, so dual entry points, allocation/CPU, no-network/no-file, and `metrics` benchmarks still need work.
+5. **Sites/source map:** the first version covers core sites and Rust listener registration sites, with 256 dynamic sites; `CtxHost::observability_sites()` resolves `CodeSiteId -> file/line/column` in a controlled environment. A standalone source-map tool and stable business sites are not implemented.
+6. **Performance and privacy acceptance:** feature-off build checks, snapshot deny-list tests, a CI feature-on test, and one same-process A/B reference measurement are in place; mode=off measured +2.5%, above the 1% target; serial/bail/parallel/waterfall now have compile-time dual entry points, while allocation/CPU, no-network/no-file, a more complete build split, and `metrics` benchmarks still need work.
 7. **Documentation and later exporters:** both design documents are updated; Prometheus/JSON, cross-process tracing, stable business sites, and product alerts need separate designs.
 
 ## 7. Out of scope

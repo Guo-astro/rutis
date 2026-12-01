@@ -945,6 +945,16 @@ impl EventBus {
             // ends with the dispatch, no earlier than the calls it covers.
             let listeners = before.len() + entries.base().len() + after.len();
             let mut flight = DispatchFlight::new(owned.dispatch, listeners);
+            let observed = {
+                #[cfg(feature = "observability")]
+                {
+                    owned.metrics.is_some()
+                }
+                #[cfg(not(feature = "observability"))]
+                {
+                    false
+                }
+            };
             for entry in before.iter().chain(entries.base()).chain(after.iter()) {
                 // A synchronous listener runs here instead of through a future
                 // the emit polls to completion at once: building and polling
@@ -954,7 +964,12 @@ impl EventBus {
                         continue;
                     }
                     let inv = owned.inv();
-                    if let Err(error) = run::call_sync_listener(entry, &**listener, &inv) {
+                    let result = if observed {
+                        run::call_sync_listener::<true>(entry, &**listener, &inv)
+                    } else {
+                        run::call_sync_listener::<false>(entry, &**listener, &inv)
+                    };
+                    if let Err(error) = result {
                         run::report_listener(&owned.emitter, &owned.name, entry, error);
                     }
                     continue;
@@ -964,12 +979,21 @@ impl EventBus {
                 let Some(call_flight) = owned.bus.start_alone(entry) else {
                     continue;
                 };
-                let call = run::emit_call(
-                    owned.clone(),
-                    entry.clone(),
-                    call_flight,
-                    Some(ticket.clone()),
-                );
+                let call: BoxFuture<'_, ()> = if observed {
+                    Box::pin(run::emit_call::<true>(
+                        owned.clone(),
+                        entry.clone(),
+                        call_flight,
+                        Some(ticket.clone()),
+                    ))
+                } else {
+                    Box::pin(run::emit_call::<false>(
+                        owned.clone(),
+                        entry.clone(),
+                        call_flight,
+                        Some(ticket.clone()),
+                    ))
+                };
                 if let Started::Pending(rest) = first_poll(call).await {
                     crate::sync::spawn(&spawn_handle, rest);
                 }
@@ -1019,7 +1043,11 @@ impl EventBus {
                 #[cfg(feature = "observability")]
                 metrics: ctx.shared().metrics_arc(),
             });
-            run_parallel(owned, entries, ctx.handle()).await
+            #[cfg(feature = "observability")]
+            if owned.metrics.is_some() {
+                return run_parallel::<true>(owned, entries, ctx.handle()).await;
+            }
+            run_parallel::<false>(owned, entries, ctx.handle()).await
         })
     }
 
@@ -1045,7 +1073,11 @@ impl EventBus {
                 #[cfg(feature = "observability")]
                 metrics: ctx.shared().metrics(),
             };
-            run_serial(&inv, &entries).await
+            #[cfg(feature = "observability")]
+            if inv.metrics.is_some() {
+                return run_serial::<true>(&inv, &entries).await;
+            }
+            run_serial::<false>(&inv, &entries).await
         })
     }
 
@@ -1119,7 +1151,11 @@ impl EventBus {
             #[cfg(feature = "observability")]
             metrics: ctx.shared().metrics(),
         };
-        run_bail(&inv, &entries)
+        #[cfg(feature = "observability")]
+        if inv.metrics.is_some() {
+            return run_bail::<true>(&inv, &entries);
+        }
+        run_bail::<false>(&inv, &entries)
     }
 
     /// `waterfall`, synchronously (`waterfall(event).sync(terminal)`): the
@@ -1286,6 +1322,10 @@ impl EventBus {
                 #[cfg(feature = "observability")]
                 metrics: ctx.shared().metrics(),
             };
+            #[cfg(feature = "observability")]
+            let observed = inv.metrics.is_some();
+            #[cfg(not(feature = "observability"))]
+            let observed = false;
             let out = match call.mode {
                 Mode::Waterfall => {
                     let terminal: Box<dyn ErasedTerminal + Send> = match call.next {
@@ -1306,12 +1346,22 @@ impl EventBus {
                         metrics: ctx.shared().metrics_arc(),
                     };
                     let next = AsyncNext::start(rest, Vec::new(), terminal);
-                    run::call_async(&entry, &inv, Some(next)).await
+                    if observed {
+                        run::call_async::<true>(&entry, &inv, Some(next)).await
+                    } else {
+                        run::call_async::<false>(&entry, &inv, Some(next)).await
+                    }
                 }
                 Mode::Bail => Err(Error::from(ErrorKind::Validation {
                     issues: vec!["bail is synchronous: use invoke_entry_sync".to_owned()],
                 })),
-                _ => run::call_async(&entry, &inv, None).await,
+                _ => {
+                    if observed {
+                        run::call_async::<true>(&entry, &inv, None).await
+                    } else {
+                        run::call_async::<false>(&entry, &inv, None).await
+                    }
+                }
             };
             drop(flight);
             match (call.mode, out) {
@@ -1351,8 +1401,18 @@ impl EventBus {
             #[cfg(feature = "observability")]
             metrics: ctx.shared().metrics(),
         };
+        #[cfg(feature = "observability")]
+        let observed = inv.metrics.is_some();
+        #[cfg(not(feature = "observability"))]
+        let observed = false;
         let out = match call.mode {
-            Mode::Bail => run::call_sync(&entry, &inv, None),
+            Mode::Bail => {
+                if observed {
+                    run::call_sync::<true>(&entry, &inv, None)
+                } else {
+                    run::call_sync::<false>(&entry, &inv, None)
+                }
+            }
             mode => Err(Error::from(ErrorKind::Validation {
                 issues: vec![format!("{mode} is asynchronous: use invoke_entry")],
             })),

@@ -316,7 +316,11 @@ impl AsyncNext {
     }
 
     pub fn invoke(self) -> BoxFuture<'static, Result<Option<Value>, Error>> {
-        Box::pin(async move { run_from(&self.chain, self.from).await })
+        #[cfg(feature = "observability")]
+        if self.chain.inv.metrics.is_some() {
+            return Box::pin(async move { run_from::<true>(&self.chain, self.from).await });
+        }
+        Box::pin(async move { run_from::<false>(&self.chain, self.from).await })
     }
 
     /// [`invoke`](Self::invoke), its value as a `V` (a listener's `next`).
@@ -324,8 +328,15 @@ impl AsyncNext {
     where
         V: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
+        #[cfg(feature = "observability")]
+        if self.chain.inv.metrics.is_some() {
+            return Box::pin(async move {
+                let value = run_from::<true>(&self.chain, self.from).await?;
+                crate::events::into_typed::<V>(&self.chain.inv.inv(), value)
+            });
+        }
         Box::pin(async move {
-            let value = run_from(&self.chain, self.from).await?;
+            let value = run_from::<false>(&self.chain, self.from).await?;
             crate::events::into_typed::<V>(&self.chain.inv.inv(), value)
         })
     }
@@ -333,7 +344,10 @@ impl AsyncNext {
 
 /// The rest of `chain` from entry `from` on: the first entry still there,
 /// with the rest after it as its `next`; the terminal when none is left.
-async fn run_from(chain: &Arc<Chain>, from: usize) -> Result<Option<Value>, Error> {
+async fn run_from<const METRICS: bool>(
+    chain: &Arc<Chain>,
+    from: usize,
+) -> Result<Option<Value>, Error> {
     let inv = chain.inv.inv();
     // The rest of the chain: this call reaches the first entry that admits it
     // and hands the rest to that entry's `next`, so one owner at most.
@@ -348,7 +362,7 @@ async fn run_from(chain: &Arc<Chain>, from: usize) -> Result<Option<Value>, Erro
             chain: chain.clone(),
             from: index + 1,
         };
-        let out = call_async(entry, &inv, Some(next)).await;
+        let out = call_async::<METRICS>(entry, &inv, Some(next)).await;
         drop(flight);
         return out;
     }
@@ -365,13 +379,17 @@ impl Drop for EndOnDrop {
 }
 
 /// Call one entry in an async mode. `next` only in a waterfall.
-pub(crate) fn call_async<'a>(
+pub(crate) fn call_async<'a, const METRICS: bool>(
     entry: &'a Entry,
     inv: &'a Inv<'a>,
     next: Option<AsyncNext>,
 ) -> BoxFuture<'a, Result<Option<Value>, Error>> {
     #[cfg(feature = "observability")]
-    let sample = listener_sample(inv, entry);
+    let sample = if METRICS {
+        listener_sample(inv, entry)
+    } else {
+        None
+    };
     match &entry.body {
         Body::Async(listener) => {
             #[cfg(feature = "observability")]
@@ -538,8 +556,11 @@ impl SyncNext<'_> {
                 chain: &self.chain[index + 1..],
                 terminal: self.terminal,
             };
-            let out = call_sync(entry, self.inv, Some(next));
-            return out;
+            #[cfg(feature = "observability")]
+            if self.inv.metrics.is_some() {
+                return call_sync::<true>(entry, self.inv, Some(next));
+            }
+            return call_sync::<false>(entry, self.inv, Some(next));
         }
         user_call(self.inv.emitter, || self.terminal.call(self.inv))
     }
@@ -547,13 +568,17 @@ impl SyncNext<'_> {
 
 /// Call one entry synchronously: in `bail` (`next` is `None`) or in a
 /// synchronous waterfall (`next` is the rest of its chain).
-pub(crate) fn call_sync(
+pub(crate) fn call_sync<const METRICS: bool>(
     entry: &Entry,
     inv: &Inv<'_>,
     next: Option<SyncNext<'_>>,
 ) -> Result<Option<Value>, Error> {
     #[cfg(feature = "observability")]
-    let sample = listener_sample(inv, entry);
+    let sample = if METRICS {
+        listener_sample(inv, entry)
+    } else {
+        None
+    };
     let out = match &entry.body {
         Body::Sync(listener) => user_call(&entry.ctx, || listener.call(&entry.ctx, inv, next)),
         Body::Async(_) => Err(async_listener(entry, inv)),
@@ -585,7 +610,7 @@ pub(crate) fn call_sync(
 // ── modes ────────────────────────────────────────────────────────
 
 /// Collect `parallel`'s results: errors in registration order.
-pub(crate) async fn run_parallel(
+pub(crate) async fn run_parallel<const METRICS: bool>(
     owned: Arc<OwnedInv>,
     entries: Vec<Arc<Entry>>,
     handle: &tokio::runtime::Handle,
@@ -600,7 +625,7 @@ pub(crate) async fn run_parallel(
         let call = async move {
             let _flight: CallFlight = flight;
             let inv = owned.inv();
-            (index, call_async(&entry, &inv, None).await)
+            (index, call_async::<METRICS>(&entry, &inv, None).await)
         };
         match first_poll(call).await {
             Started::Done(result) => results.push(result),
@@ -631,7 +656,7 @@ pub(crate) async fn run_parallel(
     }
 }
 
-pub(crate) async fn run_serial(
+pub(crate) async fn run_serial<const METRICS: bool>(
     inv: &Inv<'_>,
     entries: &[Arc<Entry>],
 ) -> Result<Option<Value>, Error> {
@@ -640,7 +665,7 @@ pub(crate) async fn run_serial(
         if !inv.bus.start(entry, &mut flight) {
             continue;
         }
-        let out = call_async(entry, inv, None).await;
+        let out = call_async::<METRICS>(entry, inv, None).await;
         match out? {
             Some(value) if !value.is_no_result() => return Ok(Some(value)),
             _ => {}
@@ -649,13 +674,16 @@ pub(crate) async fn run_serial(
     Ok(None)
 }
 
-pub(crate) fn run_bail(inv: &Inv<'_>, entries: &[Arc<Entry>]) -> Result<Option<Value>, Error> {
+pub(crate) fn run_bail<const METRICS: bool>(
+    inv: &Inv<'_>,
+    entries: &[Arc<Entry>],
+) -> Result<Option<Value>, Error> {
     let mut flight = DispatchFlight::new(inv.dispatch, entries.len());
     for entry in entries {
         if !inv.bus.start(entry, &mut flight) {
             continue;
         }
-        let out = call_sync(entry, inv, None);
+        let out = call_sync::<METRICS>(entry, inv, None);
         match out? {
             Some(value) if !value.is_no_result() => return Ok(Some(value)),
             _ => {}
@@ -666,7 +694,7 @@ pub(crate) fn run_bail(inv: &Inv<'_>, entries: &[Arc<Entry>]) -> Result<Option<V
 
 /// One `emit` call, in its own task when it does not finish at once; its
 /// failure is reported, never returned (§5.6).
-pub(crate) async fn emit_call(
+pub(crate) async fn emit_call<const METRICS: bool>(
     owned: Arc<OwnedInv>,
     entry: Arc<Entry>,
     flight: CallFlight,
@@ -675,7 +703,7 @@ pub(crate) async fn emit_call(
     let _flight = flight;
     let _ticket = ticket;
     let inv = owned.inv();
-    if let Err(error) = call_async(&entry, &inv, None).await {
+    if let Err(error) = call_async::<METRICS>(&entry, &inv, None).await {
         report_listener(&owned.emitter, &owned.name, &entry, error);
     }
 }
@@ -683,13 +711,17 @@ pub(crate) async fn emit_call(
 /// [`call_async`] for a synchronous listener, without the future an `emit`
 /// would poll to completion at once: one boxing per call was a large part of
 /// what a status change to many listeners cost (#980).
-pub(crate) fn call_sync_listener(
+pub(crate) fn call_sync_listener<const METRICS: bool>(
     entry: &Entry,
     listener: &dyn crate::events::ErasedSync,
     inv: &Inv<'_>,
 ) -> Result<Option<Value>, Error> {
     #[cfg(feature = "observability")]
-    let sample = listener_sample(inv, entry);
+    let sample = if METRICS {
+        listener_sample(inv, entry)
+    } else {
+        None
+    };
     let out = catch_unwind(AssertUnwindSafe(|| listener.call(&entry.ctx, inv, None)))
         .unwrap_or_else(|panic| Err(panic_error(panic)));
     #[cfg(feature = "observability")]

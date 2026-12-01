@@ -33,6 +33,18 @@ impl DynPlugin for Noop {
     }
 }
 
+struct WithCleanup;
+
+impl DynPlugin for WithCleanup {
+    fn name(&self) -> &str {
+        "obs-cleanup"
+    }
+
+    fn apply<'a>(&'a self, _: &'a Ctx) -> BoxFuture<'a, Result<Effect, Error>> {
+        Box::pin(async { Ok(Effect::Disposer(Box::new(|| Ok(())))) })
+    }
+}
+
 fn root(mode: InstrumentMode) -> Ctx {
     Ctx::root_with_instrument_mode(tokio::runtime::Handle::current(), mode)
 }
@@ -117,6 +129,40 @@ async fn metrics_records_events_services_and_apply() {
 }
 
 #[tokio::test]
+async fn metrics_records_emit_admission() {
+    let root = root(InstrumentMode::Metrics);
+    root.emit(Ping(1)).expect("admit the emit");
+
+    let snapshot = root.observability_snapshot();
+    let admission =
+        row(&snapshot, OperationId::EventDispatch, Phase::Admission).expect("an admission row");
+    assert!(admission.ok >= 1, "{admission:?}");
+}
+
+#[tokio::test]
+async fn metrics_records_a_failed_lookup() {
+    let root = root(InstrumentMode::Metrics);
+    assert!(root.require::<u64>().is_err());
+
+    let snapshot = root.observability_snapshot();
+    let lookup = row(&snapshot, OperationId::ServiceCall, Phase::Lookup).expect("a lookup row");
+    assert!(lookup.error >= 1, "{lookup:?}");
+}
+
+#[tokio::test]
+async fn metrics_records_cleanup() {
+    let root = root(InstrumentMode::Metrics);
+    let view = root.plugin(WithCleanup);
+    wait_active(&view).await;
+    view.shutdown().await.expect("shutdown the fiber");
+
+    let snapshot = root.observability_snapshot();
+    let cleanup =
+        row(&snapshot, OperationId::FiberLifecycle, Phase::Cleanup).expect("a cleanup row");
+    assert!(cleanup.ok >= 1, "{cleanup:?}");
+}
+
+#[tokio::test]
 async fn sampled_keeps_bounded_internal_samples() {
     let root = root(InstrumentMode::Sampled);
     let _listener = root
@@ -177,6 +223,26 @@ async fn different_registration_lines_get_different_sites() {
         sites.len() >= 2,
         "one site for both registrations: {sites:?}"
     );
+}
+
+#[tokio::test]
+async fn site_map_matches_the_snapshot_id() {
+    let root = root(InstrumentMode::Metrics);
+    let _listener = root
+        .on::<Ping>(|_, _| async { Ok(None) })
+        .expect("register a listener");
+    root.serial(Ping(1)).await.expect("dispatch");
+
+    let snapshot = root.observability_snapshot();
+    let listener =
+        row(&snapshot, OperationId::EventDispatch, Phase::Listener).expect("a listener row");
+    let sites = root.observability_sites();
+    let site = sites
+        .iter()
+        .find(|site| site.code_site == listener.code_site)
+        .expect("the listener site in the source map");
+    assert!(site.file.ends_with("observability.rs"), "{site:?}");
+    assert!(site.line > 0, "{site:?}");
 }
 
 #[tokio::test]

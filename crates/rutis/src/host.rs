@@ -37,7 +37,7 @@ use crate::Ctx;
 pub mod observability {
     pub use crate::instrument::InstrumentMode;
     pub use crate::observability::{
-        CodeSiteId, MetricRow, ObservabilitySnapshot, OperationId, OutcomeCode, Phase,
+        CodeSiteId, MetricRow, ObservabilitySnapshot, OperationId, OutcomeCode, Phase, SiteRecord,
         TimingSample, LATENCY_BUCKETS_NS,
     };
 }
@@ -112,6 +112,13 @@ pub trait CtxHost: sealed::Sealed {
     /// Reading it does not call plugin code or change runtime state.
     #[cfg(feature = "observability")]
     fn observability_snapshot(&self) -> observability::ObservabilitySnapshot;
+
+    /// The source locations behind dynamic [`CodeSiteId`](observability::CodeSiteId)
+    /// values seen by this process. This is the source-map side of the
+    /// feature: keep it in a controlled build or operations environment and
+    /// never expose it to product users, plugin APIs, or wire messages.
+    #[cfg(feature = "observability")]
+    fn observability_sites(&self) -> Vec<observability::SiteRecord>;
 
     /// The root fiber's view, to dispose the whole tree or restart the root.
     /// `None` once final shutdown has finished and every `FiberView` is dropped.
