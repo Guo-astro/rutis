@@ -25,6 +25,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 | `rutis-bridge` | Connects processes, languages, and machines, with no language of its own. `websocket` enables the WebSocket transport; `cordis` mounts Cordis plugins and generates Rust bindings (see [Cordis](cordis.en.md)); `testing` enables compatibility tests. |
 | `rutis-types` | In `[build-dependencies]`: writes the TypeScript declarations and Python types of [marked Rust services](#mark-the-type-rutisservice) from `build.rs`. |
 
+The stable local-runtime constructors are `rutis_host::connect::SpawnPlugin` and the five `rutis_host::languages` functions `node::launcher(package)`, `python::launcher(project)`, `go::launcher(binary, project)`, `swift::launcher(binary, project)` and `bun::launcher(program, package, project)`. The [0.19 migration guide](../migration-0.19.en.md) uses the same paths.
+
 Enable only the rutis-loader language features you use so the application compiles and starts only the required components.
 
 ## Mount Rust plugins
@@ -112,7 +114,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 What waiting on a mounted plugin waits for:
 
 - `view.await` (and `update`, `restart`) returns once the fiber has handled what was queued for it: its load, the update, the restart. A plugin whose `Deps` are not all there does not load: it stays `Pending`, and `view.await` returns `Ok(())` all the same, with the plugin not running.
-- To wait until the plugin runs, watch its state: `view.watch()` receives every change of state; wait for `Active` (running) or `Failed` (the load failed, its error in the snapshot's `error`). With a dependency missing this waits on; bound it with `tokio::time::timeout`, and on a timeout `view.state()` and `root.diagnostics()` say what the plugin waits for.
+- To check startup, `view.running(limit).await` succeeds after `apply` completes. It returns the row's diagnostic immediately on failure or when a required service has no provider. The limit bounds the wait.
+- When the provider can register later, use `view.watch()`. Its receiver keeps the latest snapshot. Wait for `Active`, `Failed` or `Disposed` according to the host's lifecycle and read the failure from the snapshot. Use `tokio::time::timeout` if the host has a deadline. On expiry, `root.diagnostics()` identifies missing services.
 - A plugin still waiting after 10 seconds is reported once to the error sink: `ErrorKind::StillWaiting` names it and the services it misses (the default sink prints `printer: still waiting after 10s for app::Greeting: …`), and it goes on waiting. rutis's own plugins (transports, links, runtimes, the loader) are not reported: their own state says what they wait for. `root.report_waiting_after(Some(duration))` changes the delay for the whole tree, `None` turns it off ([dependency diagnostics](../core-features.en.md#dependency-diagnostics)).
 - Mounting order does not change the outcome: a consumer mounted before its provider waits for it. The example above mounts the provider first, so the consumer runs by the time `view.await` returns.
 
@@ -246,7 +249,10 @@ root.provide(Calendar::new())?;    // that is all
 ```
 
 ```ts
-const calendar = ctx.use<Services['calendar']>('calendar')
+import type { ServiceReads } from './service-reads.js'
+
+const services: ServiceReads = ctx
+const calendar = services.use('calendar')
 const entry = await calendar.add({ title: 'Standup', startsAt: Date.now() })
 ```
 
@@ -799,6 +805,8 @@ A method returning `Result<T, E>` (`std::result::Result`, an alias of it, `anyho
 ### Declarations
 
 The file `rutis-host types` or `.typescript(…)` writes has an interface per service type, a `type` alias per data type, `RustError`, the `<Name>Thrown` types, and `Services`, the services by name: `ctx.use<Services['calendar']>('calendar')`. It passes `tsc --strict` (both examples check it). Commit it: `build.rs` rewrites it when the Rust side changes; with `rutis-host types`, run it again.
+
+The [marked-services reader](../../examples/marked-services/rows/service-reads.d.ts) constrains `use` and `get` to keys of the generated `Services`. Assign `ctx` to that type to infer each result and catch misspellings. Keep using `ctx.use<T>(name)` for names supplied at runtime.
 
 A data object is a `type` alias rather than an `interface` (#1289). TypeScript gives an interface no implicit index signature — declaration merging could add a field at any time — so an interface cannot be assigned to a recursive data value with a string index signature (`{ [key: string]: Data }`) under `tsc --strict`: `Index signature for type 'string' is missing`. A plugin could then not forward a generated DTO to a `data`-typed API, as an argument or a result. The cost is that a data object cannot be reopened: `declare module './services.js' { interface Entry { … } }` no longer adds a field to it. Write the widened type beside it instead: `type EntryWithExtra = Entry & { extra: string }`. The services, `RustError` and `Services` stay interfaces.
 

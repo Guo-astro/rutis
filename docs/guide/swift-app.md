@@ -149,7 +149,7 @@ await rutis.stop()        // 撤回服务，全部插件逆序清理，然后断
 | `token` | 接入点的共享 token。放在钥匙串里，不要写在应用代码里 |
 | `peer` | 可选：接受的 rutis 的 `id`；对端是别的 id 时拒绝 |
 | `trust` | 可选：在系统根证书之外额外信任的 CA 证书（`SecCertificate`），用于自己的 CA 签发的证书 |
-| `shutdownTimeout` | 连接结束后插件清理最多可用的秒数（10） |
+| `shutdownTimeout` | 会话停止时所有插件清理共用的秒数（10）；后续行只能使用剩余时间。 |
 | `log` | 连接与插件的状态行写到哪里（默认 stderr；例如 `{ logger.info("\($0)") }`） |
 
 - `start()` 开始拨出后即返回；重试修不好的（不合法的 id 或地址）直接抛出。此后它自己保持连接：连不上或断开时重试（从 0.5 秒起翻倍，最长 30 秒）；token 被拒每 30 秒重试。已经开始时再调用 `start()` 什么也不做。
@@ -276,6 +276,8 @@ rutis 能访问到的设备（实验室里地址固定的 Mac 或 iPad）也可�
 let rutis = RutisApp(plugins: [health, device], configs: ["device": DeviceConfig(installation: "lab-ipad")], listen: "wss://0.0.0.0:7443/rutis",
                      id: "lab-ipad", token: token, certificate: identity)   // 一个 SecIdentity
 ```
+
+若 App 或外部进程要把临时地址交给对端，等待这次绑定的日志。例如，分配到 41000 端口时回调收到 `rutis: listening on ws://127.0.0.1:41000/rutis`。此时即可把 URL 交给拨入方。
 
 `certificate` 是 TLS 身份（用 `SecPKCS12Import` 从 PKCS#12 文件得到，或取自钥匙串）；`ws://` 只限回环。端口写 `0` 表示取一个空闲端口：`log` 的 `rutis: listening on …` 一行给出是哪个，之后的每次开始都再绑定这个端口，地址保持不变。一次一个连接，新连接接管；没有 rutis 连着时 `state` 是 `.connecting`，连接上的 rutis 问候之后才是 `.connected`（10 秒内没有问候就关闭这个连接）。连接须在 10 秒内发来升级请求，同时升级的连接至多 32 个。监听器之后失败时（网络断了）按退避重新绑定（`rutis: listening failed (…); listening again in 1s`），已连着的 rutis 不受影响。rutis 一侧用一行 `rutis-host/dial` 连接它，应用连上后同样自己装上插件，它们注册为 `lab-ipad:health` 等：
 

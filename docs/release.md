@@ -13,6 +13,8 @@
 | Maven Central | `io.github.arcships:rutis`（Kotlin Multiplatform：jvm、android）、`io.github.arcships:rutis-ksp`、`io.github.arcships:rutis-testing`（没有凭据时跳过，见下文） |
 | GitHub Release | `rutis-host` 二进制 |
 
+[RC 的 API 决策](design-rc-api-2026-12-01.md)列出 Rust 宿主兼容的五个 launcher，以及 Kotlin 插件、生成代码和测试 SDK 使用的接口。用旧源码和已编译客户端验证候选产物。
+
 ## 步骤
 
 1. 改版本号：`scripts/train.mjs` 里 `crates` 列出的每个 crate 的 Cargo.toml（以及它们之间、和工作区其他 crate 对它们的依赖版本），`node/rutis`、`node/rutis-runtime`、`bun/rutis-bun`、`node/rutis-host` 的 package.json（`@arcships/rutis-host` 依赖的运行时和平台包版本），`python/rutis/pyproject.toml` 和 `python/rutis/rutis/peer.py` 的 `IMPLEMENTATION`，`go/rutis/internal/runtime/version.go` 的 `Version`，`kotlin/rutis/gradle.properties` 的 `version` 和 `kotlin/rutis/rutis/src/shared/kotlin/arcships/rutis/advanced/Versions.kt` 的 `VERSION`（Kotlin SDK，发布到 Maven Central），`swift/rutis/Sources/Rutis/Version.swift` 的 `sdkVersion`（Swift SDK，随根仓库的 `vX.Y.Z` tag 发布），`crates/rutis-host/pyproject.toml` 里 `rutis` 的范围。`node scripts/train.mjs` 检查它们一致，CI 也会跑。指南里写出的版本号（`README.md`、`README.zh-CN.md`、`docs/guide/` 的 `rust-host`、`cordis`、`typescript-plugin`、`python-plugin`、`README` 等，搜上一个版本号）也在这个 PR 里改，两种语言都改。Python 插件对 `rutis` 的下限（`python-plugin`、`plugin-api` 里的 `rutis>=0.17`，#672）不改，只在插件 API 变化时提高；`rutis-host new` 的模板写的是生成它的 rutis-host 自己的版本，不用手改。同一个 PR 里保存本版本的持久化样本（`tests/fixtures/persisted/`，见下文[持久化样本](#持久化样本)），写好发布说明 `docs/releases/X.Y.Z.md` 与 `.en.md`，并在 [CHANGELOG.md](../CHANGELOG.md) 与 [CHANGELOG.zh-CN.md](../CHANGELOG.zh-CN.md) 的表头下加这个版本的一行（版本、日期、一句话的变化、两份说明的链接）。
