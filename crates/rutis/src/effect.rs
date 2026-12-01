@@ -122,7 +122,7 @@ impl EffectRecord {
                 .owner
                 .as_ref()
                 .and_then(Weak::upgrade)
-                .map(|fiber| fiber.ctx.clone());
+                .and_then(|fiber| fiber.ctx.shared().metrics().map(|_| fiber.ctx.clone()));
             crate::sync::spawn(handle, async move {
                 #[cfg(feature = "observability")]
                 let sample = observer.as_ref().and_then(|ctx| {

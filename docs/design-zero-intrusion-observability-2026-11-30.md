@@ -56,7 +56,8 @@ mode 只由宿主设置，普通插件没有设置、读取或导出观测的 AP
 
 - Rutis 核心边界使用维护者登记的常量，例如 `rutis.event_bus.emit`、`rutis.event_bus.run_listener`、`rutis.ctx.require`。核心 ID 一经发布不复用。
 - 插件 listener 在注册时记录注册位置；记录发生在冷路径，不在异步 listener 执行时扫描 backtrace。没有可用位置时使用 `unknown`。
-- Rust 的注册位置可以由 `#[track_caller]` 捕获，并在启用 feature 时映射为本次构建的 `CodeSiteId`。它是**构建内稳定**的，不承诺文件移动后仍相同；需要跨版本比较时必须使用 `build_id + CodeSiteId`。
+- Rust 的注册位置由 `#[track_caller]` 捕获；启用 feature 且该 root 开启观测时，`CodeSiteId` 取 `file + line + column` 的 28 位 FNV-1a 哈希。同一个源码位置在相同路径下跨运行、跨进程得到同一个 ID，不依赖 listener 注册顺序；文件移动或行号变化会得到新 ID，需要跨版本比较时仍使用 `build_id + CodeSiteId`。
+- 哈希碰撞时保留先登记的 site，后一个记入 `unknown`，不合并两个位置的计数。root 的 mode=`off` 时不为注册位置分配 site。
 - 业务代码若需要跨重构保持逻辑身份，可以显式使用 SDK 提供的稳定 site 名称；该名称经过构建期映射，不进入运行时指标。没有显式名称不影响现有插件工作。
 - site registry 有固定上限。达到上限后统一使用 `unknown`，不得按请求无限增长。
 
@@ -108,7 +109,7 @@ build_id + CodeSiteId -> package / symbol / file / line
 
 - `EventDispatch/Admission` 在 `emit` 被接纳后记录一次；拒绝的 `emit` 记录固定 `error`，不记录事件内容。`parallel`、`serial`、`waterfall` 的 admission 尚未接入。
 - `EventDispatch/Selection` 只记录选择操作的聚合时延和结果。
-- `EventDispatch/Listener` 在 listener 开始和结束边界记录；panic、错误、取消统一映射为固定 outcome。
+- `EventDispatch/Listener` 在 listener 开始和结束边界记录；第一版把成功记为 `ok`、panic/错误/取消记为 `error`，`cancelled`、`timeout`、`unknown` 已保留但尚未细分。
 - `ServiceCall/Lookup` 只记录 lookup 结果类别；服务类型的内部 `TypeKey` 不向快照输出。
 - `FiberLifecycle/Apply` 与 `Cleanup` 记录生命周期阶段和固定 outcome；cleanup 名称不作为动态 label。
 

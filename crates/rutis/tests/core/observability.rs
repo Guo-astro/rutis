@@ -156,6 +156,30 @@ async fn snapshot_carries_no_business_data() {
 }
 
 #[tokio::test]
+async fn different_registration_lines_get_different_sites() {
+    let root = root(InstrumentMode::Metrics);
+    let _a = root
+        .on::<Ping>(|_, _| async { Ok(None) })
+        .expect("first listener");
+    let _b = root
+        .on::<Ping>(|_, _| async { Ok(None) })
+        .expect("second listener");
+
+    root.serial(Ping(1)).await.expect("dispatch");
+    let snapshot = root.observability_snapshot();
+    let sites: std::collections::BTreeSet<u32> = snapshot
+        .rows
+        .iter()
+        .filter(|row| row.operation == OperationId::EventDispatch && row.phase == Phase::Listener)
+        .map(|row| row.code_site.value())
+        .collect();
+    assert!(
+        sites.len() >= 2,
+        "one site for both registrations: {sites:?}"
+    );
+}
+
+#[tokio::test]
 async fn two_roots_keep_separate_modes() {
     let measured = root(InstrumentMode::Metrics);
     let quiet = root(InstrumentMode::Off);

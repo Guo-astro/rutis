@@ -332,7 +332,7 @@ impl<'c, E: Event> Listen<'c, E> {
             self.opts,
             None,
             label,
-            site_id(location),
+            site_id(self.ctx, location),
         )
     }
 }
@@ -340,12 +340,15 @@ impl<'c, E: Event> Listen<'c, E> {
 // ── dispatch ─────────────────────────────────────────────────────
 
 #[cfg(feature = "observability")]
-fn site_id(location: &'static std::panic::Location<'static>) -> u32 {
+fn site_id(ctx: &Ctx, location: &'static std::panic::Location<'static>) -> u32 {
+    if ctx.shared().metrics().is_none() {
+        return 0;
+    }
     crate::observability::site_for(location).value()
 }
 
 #[cfg(not(feature = "observability"))]
-fn site_id(_: &'static std::panic::Location<'static>) -> u32 {
+fn site_id(_: &Ctx, _: &'static std::panic::Location<'static>) -> u32 {
     0
 }
 
@@ -653,12 +656,14 @@ impl Ctx {
     /// Withdrawn when the plugin stops (or by the returned [`Disposer`]).
     /// An `async |event, call|` closure needs its argument types written
     /// ([`Listener`]).
+    #[track_caller]
     pub fn on<E: Event>(&self, listener: impl Listener<E>) -> Result<Disposer, Error> {
         self.listen::<E>().on(listener)
     }
 
     /// Listen to `E` with a synchronous closure, which every mode can call
     /// (`bail` needs one).
+    #[track_caller]
     pub fn on_sync<E: Event>(
         &self,
         listener: impl Fn(Arc<E>, SyncCall<'_, E>) -> Result<Option<E::Value>, Error>

@@ -146,7 +146,7 @@ pub const LATENCY_BUCKETS_NS: [u64; 9] = [
 ];
 
 /// Core code sites. They stay stable across builds of this crate; dynamic
-/// listener sites start at [`FIRST_DYNAMIC_SITE`].
+/// listener sites are derived from their source location and stay above these.
 pub(crate) const SITE_EVENT_ADMISSION: CodeSiteId = CodeSiteId::from_raw(1);
 pub(crate) const SITE_EVENT_SELECTION: CodeSiteId = CodeSiteId::from_raw(2);
 pub(crate) const SITE_SERVICE_LOOKUP: CodeSiteId = CodeSiteId::from_raw(3);
@@ -154,16 +154,20 @@ pub(crate) const SITE_FIBER_APPLY: CodeSiteId = CodeSiteId::from_raw(4);
 pub(crate) const SITE_FIBER_CLEANUP: CodeSiteId = CodeSiteId::from_raw(5);
 pub(crate) const SITE_REMOTE_LISTENER: u32 = 6;
 
-/// Where dynamic listener sites begin; values below are core sites.
-const FIRST_DYNAMIC_SITE: u32 = 64;
+/// Dynamic sites set the high bit pattern; the low 28 bits are the source
+/// location hash. This keeps them apart from the core sites above and makes
+/// the same `Location` produce the same id in every run and every process
+/// built from the same source path.
+const DYNAMIC_SITE_BASE: u32 = 0x1000_0000;
+const DYNAMIC_SITE_MASK: u32 = 0x0fff_ffff;
 
 /// A bounded number of distinct registration sites. After this, new sites use
 /// [`CodeSiteId::UNKNOWN`] so a dynamic plugin cannot grow the registry.
-const MAX_DYNAMIC_SITES: u32 = 256;
+const MAX_DYNAMIC_SITES: usize = 256;
 
 struct SiteMap {
-    next: u32,
     seen: HashMap<(&'static str, u32, u32), u32>,
+    ids: HashMap<u32, (&'static str, u32, u32)>,
 }
 
 /// The registration sites of this process: cold-path only.
@@ -173,8 +177,8 @@ static SITES: OnceLock<Mutex<SiteMap>> = OnceLock::new();
 pub(crate) fn site_for(location: &'static std::panic::Location<'static>) -> CodeSiteId {
     let map = SITES.get_or_init(|| {
         Mutex::new(SiteMap {
-            next: FIRST_DYNAMIC_SITE,
             seen: HashMap::new(),
+            ids: HashMap::new(),
         })
     });
     let mut map = map.lock().unwrap();
@@ -182,13 +186,34 @@ pub(crate) fn site_for(location: &'static std::panic::Location<'static>) -> Code
     if let Some(&id) = map.seen.get(&key) {
         return CodeSiteId::from_raw(id);
     }
-    if map.next >= FIRST_DYNAMIC_SITE + MAX_DYNAMIC_SITES {
+    if map.seen.len() >= MAX_DYNAMIC_SITES {
         return CodeSiteId::UNKNOWN;
     }
-    let id = map.next;
-    map.next += 1;
+    let id = location_id(location);
+    if map.ids.contains_key(&id) {
+        // Two source locations hash to the same 28 bits: keep the first and
+        // report the second as unknown rather than merging their counts.
+        return CodeSiteId::UNKNOWN;
+    }
     map.seen.insert(key, id);
+    map.ids.insert(id, key);
     CodeSiteId::from_raw(id)
+}
+
+/// A deterministic 28-bit hash of a source location. FNV-1a over the file
+/// path, line, and column; no per-run registration order is involved.
+fn location_id(location: &std::panic::Location<'_>) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+    };
+    feed(location.file().as_bytes());
+    feed(&location.line().to_le_bytes());
+    feed(&location.column().to_le_bytes());
+    DYNAMIC_SITE_BASE | (hash & DYNAMIC_SITE_MASK)
 }
 
 // ── aggregate store ─────────────────────────────────────────────
@@ -523,6 +548,25 @@ pub struct TimingSample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[track_caller]
+    fn id_here() -> u32 {
+        location_id(std::panic::Location::caller())
+    }
+
+    #[test]
+    fn site_ids_are_deterministic_and_location_based() {
+        let mut same_line = Vec::new();
+        for _ in 0..2 {
+            same_line.push(id_here());
+        }
+        assert_eq!(same_line[0], same_line[1]);
+        assert_eq!(same_line[0] & 0xf000_0000, DYNAMIC_SITE_BASE);
+
+        let first = id_here();
+        let second = id_here();
+        assert_ne!(first, second, "different lines need different sites");
+    }
 
     #[test]
     fn keys_round_trip_through_the_snapshot() {

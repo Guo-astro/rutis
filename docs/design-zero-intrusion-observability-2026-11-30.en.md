@@ -56,7 +56,7 @@ When semantics change, add an enum value; never reuse one. Metric consumers may 
 
 - Rutis core boundaries use maintainer-registered constants such as `rutis.event_bus.emit`, `rutis.event_bus.run_listener`, and `rutis.ctx.require`. Core IDs are never reused after release.
 - A plugin listener records its registration site at registration time; this is a cold-path operation, not a backtrace scan while an asynchronous listener runs. Without a usable site, it uses `unknown`.
-- Rust registration sites may be captured with `#[track_caller]` and mapped to a `CodeSiteId` for the current build when the feature is enabled. This is stable within a build, not across file moves; cross-version comparison requires `build_id + CodeSiteId`.
+- Rust registration sites are captured with `#[track_caller]`; when the feature is enabled and the root observes, the `CodeSiteId` is a 28-bit FNV-1a hash of `file + line + column`. The same source location under the same path gets the same ID across runs and processes, independent of listener registration order; moving a file or changing a line yields a new ID, and cross-version comparison still requires `build_id + CodeSiteId`. A hash collision keeps the first site and maps the later one to `unknown` instead of merging counts. A root with mode=`off` allocates no site for registrations.
 - Business code may use an explicit stable site name when it needs logical identity across refactors. The name is mapped at build time and does not enter runtime metrics. Existing plugins work without an explicit name.
 - The site registry has a fixed limit. Once full, new sites use `unknown`; it never grows per request.
 
@@ -108,7 +108,7 @@ This design adds no observability fields to `rutis-host` text output, ordinary p
 
 - `EventDispatch/Admission` records once after an `emit` is admitted; a rejected `emit` records fixed `error` without event data. Admission for `parallel`, `serial`, and `waterfall` is not wired yet.
 - `EventDispatch/Selection` records aggregate selection latency and outcome only.
-- `EventDispatch/Listener` records listener start/end boundaries; panic, error, and cancellation map to fixed outcomes.
+- `EventDispatch/Listener` records listener start/end boundaries; the first version records success as `ok` and panic/error/cancellation as `error`. `cancelled`, `timeout`, and `unknown` exist but are not split out yet.
 - `ServiceCall/Lookup` records only the lookup outcome category; the internal `TypeKey` is not exposed in a snapshot.
 - `FiberLifecycle/Apply` and `Cleanup` record the lifecycle phase and fixed outcome; cleanup names are not dynamic labels.
 
