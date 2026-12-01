@@ -8,6 +8,8 @@ rutis 的所有包用同一个版本号。每个版本的完整说明在 [docs/r
 
 Swift App 停机按装载逆序清理，所有插件共用 `shutdownTimeout`。多个慢清理需要更长时间的应用可以调高该预算。[#1485](https://github.com/arcships/rutis/issues/1485)
 
+Kotlin 应用停机后会释放已结束的运行对象及其连接。并发调用 `RutisApp.stop()` 时，连接只停止一次。[#1475](https://github.com/arcships/rutis/issues/1475)
+
 ## 已发布版本
 
 | 版本 | 日期 | 变化 | 说明 |

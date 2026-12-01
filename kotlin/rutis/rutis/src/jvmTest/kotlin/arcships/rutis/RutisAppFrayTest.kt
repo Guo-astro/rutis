@@ -125,6 +125,8 @@ class RutisAppFrayTest {
         val reason = "this endpoint speaks rutis.2, the dialer offered rutis.1: upgrade the dialer"
         link.refuse(reason)
         assertEquals(RutisState.Stopped("refused: incompatible ($reason); stopping"), awaitRunEnds(app))
+        app.stop()
+        assertTrue(!link.stoppedByApp, "stop reached a link that already ended")
     }
 
     /**
@@ -192,9 +194,10 @@ class RutisAppFrayTest {
      * state needs no clock, and a blocked test lets Fray schedule the run.
      */
     private fun awaitRunEnds(app: RutisApp): RutisState.Stopped {
-        val thread = assertNotNull(app.runThread, "the app has a run")
-        thread.join(10_000)
-        assertTrue(!thread.isAlive, "the run did not end")
+        app.runThread?.let { thread ->
+            thread.join(10_000)
+            assertTrue(!thread.isAlive, "the run did not end")
+        }
         val state = app.state.value
         assertTrue(state is RutisState.Stopped, "the run ended stopped: $state")
         return state

@@ -190,7 +190,7 @@ class RutisApp internal constructor(
      * One start: its thread, the one it waits for, and how to stop what it
      * connects. A thread serves only the run it was started for.
      */
-    private class Run(val previous: Run?) {
+    private class Run(var previousThread: Thread?) {
         lateinit var thread: Thread
 
         /** How to stop what this run connected, once it has; read and set under [lock]. */
@@ -203,7 +203,7 @@ class RutisApp internal constructor(
     private var current: Run? = null
 
     /**
-     * The thread of the current run, for the controlled-scheduling tests
+     * The thread of the active run, for the controlled-scheduling tests
      * (#1274): a run sets its last state before its thread ends, so joining
      * it says the run is over without waiting on the clock.
      */
@@ -250,11 +250,11 @@ class RutisApp internal constructor(
         synchronized(lock) {
             val previous = current
             if (previous != null && !previous.stopping && previous.thread.isAlive) return
-            states.value = RutisState.Connecting()
-            val started = Run(previous)
+            val started = Run(previous?.thread)
             started.thread = Thread({ run(started) }, "rutis-app-$id").apply { isDaemon = true }
             current = started
             started.thread.start()
+            states.value = RutisState.Connecting()
         }
     }
 
@@ -267,22 +267,31 @@ class RutisApp internal constructor(
         val stop = synchronized(lock) {
             val run = current ?: return
             run.stopping = true
-            run.stop
+            run.stop.also { run.stop = null }
         }
         stop?.invoke()
     }
 
     private fun run(started: Run) {
-        started.previous?.thread?.join()
-        synchronized(lock) {
-            // A later start took over: it has its own state, and its own connection.
-            if (current !== started) return
-            // Stopped while it waited for the one before it: it must not dial or bind.
-            if (started.stopping) {
-                states.value = RutisState.Stopped()
-                return
+        var reason: String? = null
+        try {
+            started.previousThread?.join()
+            started.previousThread = null
+            // A superseded or stopped start must still wait for its predecessor, but never connects.
+            if (synchronized(lock) { current !== started || started.stopping }) return
+            reason = serve(started)
+        } finally {
+            synchronized(lock) {
+                started.stop = null
+                if (current === started) {
+                    current = null
+                    states.value = RutisState.Stopped(reason)
+                }
             }
         }
+    }
+
+    private fun serve(started: Run): String? {
         val ended = try {
             when {
                 connect != null -> dial(started, connect)
@@ -292,16 +301,12 @@ class RutisApp internal constructor(
         } catch (e: Exception) {
             Ended.Refused(e.message ?: e.toString())
         }
-        val reason = when (ended) {
+        return when (ended) {
             is Ended.Refused -> {
                 log(ended.text)
                 ended.state
             }
             is Ended.Stopped -> if (ended.clean) null else "cleanups did not finish within ${shutdownTimeout.inWholeMilliseconds} ms".also(log)
-        }
-        synchronized(lock) {
-            // A start after this stop has its own state.
-            if (current === started) states.value = RutisState.Stopped(reason)
         }
     }
 
