@@ -100,6 +100,10 @@ Attach a clean lockfile upgrade from Dim with its Rust host, generated types and
 
 Record the five-role published-package trial, remaining compatibility exceptions and the maintainer decision in the [RC tracker](https://github.com/arcships/rutis/issues/1475).
 
+## 0.25.2
+
+The 0.25.2 patch carries the Swift and Kotlin shutdown fixes. The upgrade baseline is the published 0.25.1 release. The [release tracker](https://github.com/arcships/rutis/issues/1494) records package, installation and tag verification. [Release notes](releases/0.25.2.en.md)
+
 ## 0.25.1
 
 Install and validate the 0.25.1 packages together. The persisted samples match 0.25.0. Plugin API 3, session protocol 5 and configuration format 1 continue to apply. [Release notes](releases/0.25.1.en.md)

@@ -100,6 +100,10 @@ cargo run -p rutis-bridge --features websocket --example smoke -- \
 
 在 [RC 跟踪](https://github.com/arcships/rutis/issues/1475)中记录五种角色从发布包试用的结果、剩余兼容例外，以及维护者是否进入 RC 的决定。
 
+## 0.25.2
+
+0.25.2 补丁交付 Swift 和 Kotlin 的停机修复。升级基线为正式版 0.25.1。包、安装与正式 tag 的验证结果归 [#1494](https://github.com/arcships/rutis/issues/1494)。[发布说明](releases/0.25.2.md)
+
 ## 0.25.1
 
 统一安装并验证 0.25.1 的发布包。持久化样本沿用 0.25.0，插件 API 3、会话协议 5、配置格式 1 继续适用。[发布说明](releases/0.25.1.md)

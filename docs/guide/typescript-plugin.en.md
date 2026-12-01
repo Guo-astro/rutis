@@ -312,7 +312,7 @@ npm publish --access public   # runs prepack first: tsc writes dist/
 
 Or push a tag such as `v0.1.0`: the template's `.github/workflows/publish.yml` tests and publishes it (the repository needs an `NPM_TOKEN` secret).
 
-The dependency is a range such as `"@arcships/rutis": "^0.25.1"` (`rutis-host new` writes its own version); when a host has another version installed, npm gives the plugin its own copy, and several copies can coexist.
+The dependency is a range such as `"@arcships/rutis": "^0.25.2"` (`rutis-host new` writes its own version); when a host has another version installed, npm gives the plugin its own copy, and several copies can coexist.
 
 Before publishing, run `npm pack` in the plugin directory. In a host project with Node configured and the example’s `translate` service installed, run `rutis-host add /path/to/package.tgz rutis.json`, then `rutis-host check rutis.json` and `rutis-host run rutis.json`. In another terminal in the host directory, run `rutis-host status rutis.json` and `rutis-host call --config rutis.json greeter.hello Ada`. For a standalone source file, set a row’s `name` to `"./plugins/hello.ts"` directly in `rutis.json`.
 

@@ -10,10 +10,10 @@ From 0.25.1, pass `servicesOnly = true` to `RutisApp` on both apps to call servi
 
 ## 1. Dependencies
 
-Android 10 (API 29) or later, JDK 17. The Kotlin SDK is not published to Maven; it is used from source: fetch this repository's tag `v0.25.1` next to the application's project, and copy the application's `local.properties` (where the Android SDK is) into it:
+Android 10 (API 29) or later, JDK 17. The Kotlin SDK is not published to Maven; it is used from source: fetch this repository's tag `v0.25.2` next to the application's project, and copy the application's `local.properties` (where the Android SDK is) into it:
 
 ```bash
-git clone --depth 1 --branch v0.25.1 https://github.com/arcships/rutis.git ../rutis
+git clone --depth 1 --branch v0.25.2 https://github.com/arcships/rutis.git ../rutis
 cp local.properties ../rutis/kotlin/rutis/
 ```
 

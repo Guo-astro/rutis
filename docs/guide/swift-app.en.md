@@ -10,10 +10,10 @@ From 0.25.1, pass `servicesOnly: true` to `RutisApp` on both apps to call servic
 
 ## 1. Add the SDK
 
-In Xcode: File → Add Package Dependencies…, `https://github.com/arcships/rutis`, from `0.25.1`, and add the library `Rutis` to the app target. In a package:
+In Xcode: File → Add Package Dependencies…, `https://github.com/arcships/rutis`, from `0.25.2`, and add the library `Rutis` to the app target. In a package:
 
 ```swift
-.package(url: "https://github.com/arcships/rutis", from: "0.25.1"),
+.package(url: "https://github.com/arcships/rutis", from: "0.25.2"),
 // in the target:
 .product(name: "Rutis", package: "rutis"),
 ```

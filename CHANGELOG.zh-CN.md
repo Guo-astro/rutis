@@ -4,11 +4,13 @@
 
 rutis 的所有包用同一个版本号。每个版本的完整说明在 [docs/releases](docs/releases)，中英两份；[GitHub 发布页](https://github.com/arcships/rutis/releases)上是同样的说明。跨次版本升级前，先看那个版本的迁移指南（说明里有链接）。
 
-## 尚未发布
+## 0.25.2
 
 Swift App 停机按装载逆序清理，所有插件共用 `shutdownTimeout`。多个慢清理需要更长时间的应用可以调高该预算。[#1485](https://github.com/arcships/rutis/issues/1485)
 
 Kotlin 应用停机后会释放已结束的运行对象及其连接。并发调用 `RutisApp.stop()` 时，连接只停止一次。[#1475](https://github.com/arcships/rutis/issues/1475)
+
+[发布说明](docs/releases/0.25.2.md)
 
 ## 已发布版本
 
