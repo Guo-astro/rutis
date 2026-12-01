@@ -1,11 +1,27 @@
 //! The library behind the `rutis-host` binary: reading `rutis.json`, making
 //! a plugin project into a configuration, and starting what it names.
 //!
-//! It is public for the binary and its tests, not as an API: it changes with
-//! the binary, without a semver promise. The exception is
-//! [`connect::SpawnPlugin`], `rutis-host/spawn`: how an application that
-//! embeds rutis-loader starts a local runtime (the Rust host and open-host
-//! guides).
+//! Applications embedding rutis-loader can rely on [`connect::SpawnPlugin`]
+//! and these local runtime launchers: [`languages::node::launcher`],
+//! [`languages::python::launcher`], [`languages::go::launcher`],
+//! [`languages::swift::launcher`] and [`languages::bun::launcher`].
+//! The remaining modules serve the binary and can change with it.
+//!
+//! ```
+//! use std::path::Path;
+//! use rutis_host::{connect::SpawnPlugin, languages::{bun, go, node, python, swift}};
+//!
+//! let project = Path::new("app");
+//! let package = project.join("node_modules/@arcships/rutis-runtime");
+//! let binary = project.join("plugin");
+//! let _runtimes = [
+//!     SpawnPlugin::new("node", node::launcher(&package), project.join("package.json")),
+//!     SpawnPlugin::new("py", python::launcher(project), project),
+//!     SpawnPlugin::new("go", go::launcher(&binary, project), project),
+//!     SpawnPlugin::new("swift", swift::launcher(&binary, project), project),
+//!     SpawnPlugin::new("bun", bun::launcher(Path::new("bun"), &package, project), project),
+//! ];
+//! ```
 
 pub mod call;
 pub mod config;
