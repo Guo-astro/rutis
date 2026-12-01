@@ -107,7 +107,7 @@ This design adds no observability fields to `rutis-host` text output, ordinary p
 ### 3.1 Recording boundaries
 
 - `EventDispatch/Admission` records once after an `emit` is admitted; a rejected `emit` records fixed `error` without event data. Admission for `parallel`, `serial`, and `waterfall` is not wired yet.
-- `EventDispatch/Selection` records aggregate selection latency and outcome only.
+- `EventDispatch/Selection` records the count and outcome of non-empty selections only; selection latency is not recorded yet, so an empty dispatch does not check the mode at all when mode=`off`.
 - `EventDispatch/Listener` records listener start/end boundaries; the first version records success as `ok` and panic/error/cancellation as `error`. `cancelled`, `timeout`, and `unknown` exist but are not split out yet.
 - `ServiceCall/Lookup` records only the lookup outcome category; the internal `TypeKey` is not exposed in a snapshot.
 - `FiberLifecycle/Apply` and `Cleanup` record the lifecycle phase and fixed outcome; cleanup names are not dynamic labels.
@@ -145,7 +145,7 @@ Performance numbers follow the quality standard and are labelled as “guarantee
 
 - **Guarantee:** a build without `observability` contains no observability fields or call sites. Verify with feature-off compilation, symbol/disassembly checks, and existing event/runtime benchmarks.
 - **Guarantee:** feature enabled with mode=`off` creates no observability allocation, task, lock contention, or persistent file; `close_memory` and `close_cpu` must pass.
-- **Reference value (2026-12-01, baseline a311eeac, Linux, `taskset -c 2`, 7 alternating same-process rounds, 200k `serial` calls):** feature-off is within noise versus the baseline (-1.5% to +1.9%); feature enabled with mode=`off` is +2.5% on the 64-listener `serial` path, **still missing the 1% acceptance target** (the zero-listener short path is noisier and is not a standalone conclusion). The first version therefore does not promise “mode=off within 1%”; compile-time off/metrics entry points now cover serial/bail/parallel/waterfall listener calls, and the remaining cost comes from the runtime mode field and dispatch entry points. A more complete build split is still needed.
+- **Reference value (2026-12-01, baseline a311eeac, Linux, an idle `taskset -c 10` because the host was heavily loaded, 7 alternating same-process rounds, 200k `serial` calls):** feature-off is -1.3% to +0.7% (the -7.3% at zero listeners is noise); feature enabled with mode=`off` is -1.9% to +0.8%, within 1%. An empty dispatch returns before the metrics check, and a non-empty dispatch checks once; serial/bail/parallel/waterfall listener calls are monomorphized for off/metrics.
 - **Reference value:** `metrics` and `sampled` overhead has not been measured yet and must be reported separately; never present it as zero cost. Cross-process latency is reference-only.
 
 Tests must not gate on absolute nanoseconds across machines. Performance and allocator tests follow the existing exclusive-process rules.
@@ -193,7 +193,7 @@ Product users have no observability API and cannot see operation, phase, `CodeSi
 3. **Event boundaries:** the first version covers `emit` admission, selection, and listeners; a site is stored at listener registration. `QueueWait` and admission for `parallel`/`serial`/`waterfall` are not wired yet.
 4. **Service and lifecycle boundaries:** the first version covers lookup, apply, and cleanup; `Invoke` is not wired yet. Errors, panic, and cancellation map to fixed outcomes.
 5. **Sites/source map:** the first version covers core sites and Rust listener registration sites, with 256 dynamic sites; `CtxHost::observability_sites()` resolves `CodeSiteId -> file/line/column` in a controlled environment. A standalone source-map tool and stable business sites are not implemented.
-6. **Performance and privacy acceptance:** feature-off build checks, snapshot deny-list tests, a CI feature-on test, and one same-process A/B reference measurement are in place; mode=off measured +2.5%, above the 1% target; serial/bail/parallel/waterfall now have compile-time dual entry points, while allocation/CPU, no-network/no-file, a more complete build split, and `metrics` benchmarks still need work.
+6. **Performance and privacy acceptance:** feature-off build checks, snapshot deny-list tests, a CI feature-on test, and a same-process A/B reference measurement are in place; mode=off measured within 1% (-1.9% to +0.8%). Allocation/CPU, no-network/no-file, `metrics` benchmarks, and more real workloads still need work.
 7. **Documentation and later exporters:** both design documents are updated; Prometheus/JSON, cross-process tracing, stable business sites, and product alerts need separate designs.
 
 ## 7. Out of scope

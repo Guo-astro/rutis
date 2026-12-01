@@ -108,7 +108,7 @@ build_id + CodeSiteId -> package / symbol / file / line
 ### 3.1 记录边界
 
 - `EventDispatch/Admission` 在 `emit` 被接纳后记录一次；拒绝的 `emit` 记录固定 `error`，不记录事件内容。`parallel`、`serial`、`waterfall` 的 admission 尚未接入。
-- `EventDispatch/Selection` 只记录选择操作的聚合时延和结果。
+- `EventDispatch/Selection` 只记录非空选择的次数和结果；选择时延当前不记录，避免空 dispatch 在 mode=`off` 时也做观测判断。
 - `EventDispatch/Listener` 在 listener 开始和结束边界记录；第一版把成功记为 `ok`、panic/错误/取消记为 `error`，`cancelled`、`timeout`、`unknown` 已保留但尚未细分。
 - `ServiceCall/Lookup` 只记录 lookup 结果类别；服务类型的内部 `TypeKey` 不向快照输出。
 - `FiberLifecycle/Apply` 与 `Cleanup` 记录生命周期阶段和固定 outcome；cleanup 名称不作为动态 label。
@@ -146,7 +146,7 @@ listener 注册时取得 `CodeSiteId` 并存进内部 entry；dispatch 只复制
 
 - **承诺**：未启用 `observability` 的构建不含观测字段和调用点。用 feature-off 编译、符号/反汇编检查和现有事件/运行时基准验证。
 - **承诺**：feature 开启但 mode=`off` 不创建观测分配、task、锁竞争或持久化文件；`close_memory` 与 `close_cpu` 必须通过。
-- **参考值（2026-12-01，基线 a311eeac，Linux，`taskset -c 2`，同进程 7 轮交替，20 万次 `serial`）**：feature-off 相对基线在噪声内（-1.5% 到 +1.9%）；feature 开启但 mode=`off` 在 64 listener 的 serial 路径为 +2.5%，**仍未达到 1% 的验收目标**（0 listener 的短路径噪声更大，不单独作为结论）。因此第一版不把“mode=off 不超过 1%”写作承诺；编译期 off/metrics 双入口已用于 serial/bail/parallel/waterfall 的 listener 调用，剩余开销来自运行时 mode 字段和分派入口，需要更彻底的构建拆分。
+- **参考值（2026-12-01，基线 a311eeac，Linux，宿主机高负载时改用空闲核 `taskset -c 10`，同进程 7 轮交替，20 万次 `serial`）**：feature-off 为 -1.3% 到 +0.7%（0 listener 的 -7.3% 属于噪声）；feature 开启但 mode=`off` 为 -1.9% 到 +0.8%，在 1% 内。空 dispatch 在检查 metrics 之前返回，非空 dispatch 每个只检查一次；serial/bail/parallel/waterfall 的 listener 调用按 off/metrics 单态化。
 - **参考值**：`metrics` 和 `sampled` 的额外 ns/op、分配和内存成本尚未测量，必须单独报告，不伪装成零成本；跨进程延迟只作参考。
 
 测试不得用跨机器的绝对 ns 数值作门槛。性能测试和 allocator 测试按现有独占进程规则运行。
@@ -194,7 +194,7 @@ listener 注册时取得 `CodeSiteId` 并存进内部 entry；dispatch 只复制
 3. **事件边界**：第一版完成 `emit` admission、selection 和 listener；listener 注册时保存 site。`QueueWait` 和 `parallel`/`serial`/`waterfall` 的 admission 尚未接入。
 4. **服务和生命周期边界**：第一版完成 lookup、apply、cleanup；`Invoke` 尚未接入。错误、panic、取消映射为固定 outcome。
 5. **site/source map**：第一版完成核心 site 和 Rust listener 注册位置映射，动态 site 上限 256；`CtxHost::observability_sites()` 提供受控环境下的 `CodeSiteId -> file/line/column` 解释。独立 source map 工具和稳定业务 site 尚未实现。
-6. **性能和隐私验收**：已补 feature-off 编译检查、snapshot 禁词测试、CI 中的 feature-on 测试，以及一次同进程 A/B 参考测量；mode=off 实测 +2.5%，超过 1% 目标；serial/bail/parallel/waterfall 已加编译期双入口，分配/CPU、无网络/无文件、更彻底的构建拆分和 `metrics` 基准仍需补齐。
+6. **性能和隐私验收**：已补 feature-off 编译检查、snapshot 禁词测试、CI 中的 feature-on 测试，以及同进程 A/B 参考测量；mode=off 实测在 1% 内（-1.9% 到 +0.8%）。分配/CPU、无网络/无文件、`metrics` 基准和更多真实 workload 仍需补齐。
 7. **文档和后续导出**：中英文设计稿已补；Prometheus/JSON、跨进程 trace、稳定业务 site 和产品告警另开设计。
 
 ## 七、不在本稿

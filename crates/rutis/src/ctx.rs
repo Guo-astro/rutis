@@ -54,13 +54,9 @@ pub(crate) struct Shared {
 
 impl Shared {
     #[cfg(feature = "observability")]
+    #[inline]
     pub(crate) fn metrics(&self) -> Option<&crate::observability::Metrics> {
         self.instrument.metrics()
-    }
-
-    #[cfg(feature = "observability")]
-    pub(crate) fn metrics_arc(&self) -> Option<Arc<crate::observability::Metrics>> {
-        self.instrument.metrics_arc()
     }
 }
 
@@ -246,6 +242,7 @@ impl Ctx {
         Ok(())
     }
 
+    #[inline]
     pub(crate) fn shared(&self) -> &Arc<Shared> {
         &self.0.shared
     }

@@ -30,9 +30,6 @@ pub(crate) struct Inv<'a> {
     pub event: PayloadRef<'a>,
     pub dispatch: u64,
     pub origin: Option<u64>,
-    /// `None` when this root collects nothing; then no call site reads a clock.
-    #[cfg(feature = "observability")]
-    pub metrics: Option<&'a crate::observability::Metrics>,
 }
 
 /// An [`Inv`] that owns what it refers to, for calls that outlive the
@@ -45,8 +42,6 @@ pub(crate) struct OwnedInv {
     pub payload: Payload,
     pub dispatch: u64,
     pub origin: Option<u64>,
-    #[cfg(feature = "observability")]
-    pub metrics: Option<Arc<crate::observability::Metrics>>,
 }
 
 impl OwnedInv {
@@ -59,8 +54,6 @@ impl OwnedInv {
             event: self.payload.as_ref(),
             dispatch: self.dispatch,
             origin: self.origin,
-            #[cfg(feature = "observability")]
-            metrics: self.metrics.as_deref(),
         }
     }
 }
@@ -317,7 +310,7 @@ impl AsyncNext {
 
     pub fn invoke(self) -> BoxFuture<'static, Result<Option<Value>, Error>> {
         #[cfg(feature = "observability")]
-        if self.chain.inv.metrics.is_some() {
+        if self.chain.inv.emitter.shared().metrics().is_some() {
             return Box::pin(async move { run_from::<true>(&self.chain, self.from).await });
         }
         Box::pin(async move { run_from::<false>(&self.chain, self.from).await })
@@ -329,7 +322,7 @@ impl AsyncNext {
         V: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
         #[cfg(feature = "observability")]
-        if self.chain.inv.metrics.is_some() {
+        if self.chain.inv.emitter.shared().metrics().is_some() {
             return Box::pin(async move {
                 let value = run_from::<true>(&self.chain, self.from).await?;
                 crate::events::into_typed::<V>(&self.chain.inv.inv(), value)
@@ -557,7 +550,7 @@ impl SyncNext<'_> {
                 terminal: self.terminal,
             };
             #[cfg(feature = "observability")]
-            if self.inv.metrics.is_some() {
+            if self.inv.emitter.shared().metrics().is_some() {
                 return call_sync::<true>(entry, self.inv, Some(next));
             }
             return call_sync::<false>(entry, self.inv, Some(next));
@@ -733,7 +726,9 @@ pub(crate) fn call_sync_listener<const METRICS: bool>(
 
 #[cfg(feature = "observability")]
 fn listener_sample<'a>(inv: &'a Inv<'a>, entry: &Entry) -> Option<CallSample<'a>> {
-    inv.metrics
+    inv.emitter
+        .shared()
+        .metrics()
         .map(|metrics| metrics.start_listener(CodeSiteId::from_raw(entry.code_site)))
 }
 

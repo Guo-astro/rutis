@@ -290,6 +290,18 @@ impl Metrics {
         None
     }
 
+    pub(crate) fn count(
+        &self,
+        operation: OperationId,
+        phase: Phase,
+        site: CodeSiteId,
+        outcome: OutcomeCode,
+    ) {
+        if let Some(slot) = self.slot(operation, phase, site) {
+            slot.counts[outcome.index()].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn observe(
         &self,
         operation: OperationId,
@@ -487,12 +499,9 @@ impl Instrumentation {
         self.mode
     }
 
+    #[inline]
     pub(crate) fn metrics(&self) -> Option<&Metrics> {
         self.metrics.as_deref()
-    }
-
-    pub(crate) fn metrics_arc(&self) -> Option<Arc<Metrics>> {
-        self.metrics.clone()
     }
 
     pub(crate) fn snapshot(&self) -> ObservabilitySnapshot {

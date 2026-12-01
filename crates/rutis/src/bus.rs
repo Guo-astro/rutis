@@ -32,7 +32,7 @@ use crate::fiber::PluginId;
 use crate::key::EventKey;
 #[cfg(feature = "observability")]
 use crate::observability::{
-    outcome_of, OperationId, Phase, SITE_EVENT_ADMISSION, SITE_EVENT_SELECTION,
+    outcome_of, OperationId, OutcomeCode, Phase, SITE_EVENT_ADMISSION, SITE_EVENT_SELECTION,
 };
 use crate::{BoxFuture, Disposer, Effect};
 
@@ -46,6 +46,30 @@ fn remote_site() -> u32 {
 #[cfg(not(feature = "observability"))]
 fn remote_site() -> u32 {
     0
+}
+
+/// Count one non-empty selection, and say whether listener calls should be
+/// timed. Empty dispatches return before this check, so their hot path has no
+/// observability branch at all.
+#[cfg(feature = "observability")]
+fn observe_selection(ctx: &Ctx) -> bool {
+    match ctx.shared().metrics() {
+        Some(metrics) => {
+            metrics.count(
+                OperationId::EventDispatch,
+                Phase::Selection,
+                SITE_EVENT_SELECTION,
+                OutcomeCode::Ok,
+            );
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(not(feature = "observability"))]
+fn observe_selection(_: &Ctx) -> bool {
+    false
 }
 
 /// A test hook called after a dispatch selected its listeners (feature
@@ -690,20 +714,7 @@ impl EventBus {
         opts: &mut Opts,
         select: impl FnOnce(&mut Table) -> T,
     ) -> Result<T, Error> {
-        #[cfg(feature = "observability")]
-        let sample = ctx.shared().metrics().map(|metrics| {
-            metrics.start(
-                OperationId::EventDispatch,
-                Phase::Selection,
-                SITE_EVENT_SELECTION,
-            )
-        });
-        let result = self.snapshot_with_inner(ctx, name, mode, event, opts, select);
-        #[cfg(feature = "observability")]
-        if let Some(sample) = sample {
-            sample.finish(outcome_of(result.is_ok()));
-        }
-        result
+        self.snapshot_with_inner(ctx, name, mode, event, opts, select)
     }
 
     #[cfg_attr(not(feature = "testing"), allow(unused_variables))]
@@ -820,19 +831,21 @@ impl EventBus {
         opts: Opts,
     ) -> Result<tokio::sync::oneshot::Receiver<()>, Error> {
         #[cfg(feature = "observability")]
-        let sample = ctx.shared().metrics().map(|metrics| {
-            metrics.start(
-                OperationId::EventDispatch,
-                Phase::Admission,
-                SITE_EVENT_ADMISSION,
-            )
-        });
-        let result = self.emit_erased_inner(ctx, name, payload, opts);
-        #[cfg(feature = "observability")]
-        if let Some(sample) = sample {
-            sample.finish(outcome_of(result.is_ok()));
+        if ctx.shared().metrics().is_some() {
+            let sample = ctx.shared().metrics().map(|metrics| {
+                metrics.start(
+                    OperationId::EventDispatch,
+                    Phase::Admission,
+                    SITE_EVENT_ADMISSION,
+                )
+            });
+            let result = self.emit_erased_inner(ctx, name, payload, opts);
+            if let Some(sample) = sample {
+                sample.finish(outcome_of(result.is_ok()));
+            }
+            return result;
         }
-        result
+        self.emit_erased_inner(ctx, name, payload, opts)
     }
 
     fn emit_erased_inner(
@@ -884,6 +897,7 @@ impl EventBus {
             }
             Selected::from_vec(entries)
         };
+        let observed = observe_selection(ctx);
         let owned = Arc::new(OwnedInv {
             bus: self.clone(),
             emitter: ctx.clone(),
@@ -892,8 +906,6 @@ impl EventBus {
             payload,
             dispatch: self.dispatch_id(),
             origin: opts.origin,
-            #[cfg(feature = "observability")]
-            metrics: ctx.shared().metrics_arc(),
         });
         let handle = ctx.handle().clone();
         let mut state = self.core.state.lock().unwrap();
@@ -945,16 +957,7 @@ impl EventBus {
             // ends with the dispatch, no earlier than the calls it covers.
             let listeners = before.len() + entries.base().len() + after.len();
             let mut flight = DispatchFlight::new(owned.dispatch, listeners);
-            let observed = {
-                #[cfg(feature = "observability")]
-                {
-                    owned.metrics.is_some()
-                }
-                #[cfg(not(feature = "observability"))]
-                {
-                    false
-                }
-            };
+
             for entry in before.iter().chain(entries.base()).chain(after.iter()) {
                 // A synchronous listener runs here instead of through a future
                 // the emit polls to completion at once: building and polling
@@ -1032,6 +1035,7 @@ impl EventBus {
             if entries.is_empty() {
                 return Ok(());
             }
+            let observed = observe_selection(ctx);
             let owned = Arc::new(OwnedInv {
                 bus: bus.clone(),
                 emitter: ctx.clone(),
@@ -1040,14 +1044,12 @@ impl EventBus {
                 payload,
                 dispatch: bus.dispatch_id(),
                 origin: opts.origin,
-                #[cfg(feature = "observability")]
-                metrics: ctx.shared().metrics_arc(),
             });
-            #[cfg(feature = "observability")]
-            if owned.metrics.is_some() {
-                return run_parallel::<true>(owned, entries, ctx.handle()).await;
+            if observed {
+                run_parallel::<true>(owned, entries, ctx.handle()).await
+            } else {
+                run_parallel::<false>(owned, entries, ctx.handle()).await
             }
-            run_parallel::<false>(owned, entries, ctx.handle()).await
         })
     }
 
@@ -1062,6 +1064,10 @@ impl EventBus {
         Box::pin(async move {
             let entries = bus.snapshot(ctx, &name, Mode::Serial, &**payload.arc(), &mut opts)?;
             let entries = filter_any(&name, entries, opts.filter.take()).await?;
+            if entries.is_empty() {
+                return Ok(None);
+            }
+            let observed = observe_selection(ctx);
             let inv = Inv {
                 bus: &bus,
                 emitter: ctx,
@@ -1070,14 +1076,12 @@ impl EventBus {
                 event: payload.as_ref(),
                 dispatch: bus.dispatch_id(),
                 origin: opts.origin,
-                #[cfg(feature = "observability")]
-                metrics: ctx.shared().metrics(),
             };
-            #[cfg(feature = "observability")]
-            if inv.metrics.is_some() {
-                return run_serial::<true>(&inv, &entries).await;
+            if observed {
+                run_serial::<true>(&inv, &entries).await
+            } else {
+                run_serial::<false>(&inv, &entries).await
             }
-            run_serial::<false>(&inv, &entries).await
         })
     }
 
@@ -1110,11 +1114,10 @@ impl EventBus {
                     event: payload.as_ref(),
                     dispatch,
                     origin: opts.origin,
-                    #[cfg(feature = "observability")]
-                    metrics: ctx.shared().metrics(),
                 };
                 return terminal.call(&inv).await;
             }
+            observe_selection(ctx);
             let inv = OwnedInv {
                 bus,
                 emitter: ctx.clone(),
@@ -1123,8 +1126,6 @@ impl EventBus {
                 payload,
                 dispatch,
                 origin: opts.origin,
-                #[cfg(feature = "observability")]
-                metrics: ctx.shared().metrics_arc(),
             };
             AsyncNext::start(inv, entries, terminal).invoke().await
         })
@@ -1140,6 +1141,10 @@ impl EventBus {
         ctx.registration_preflight()?;
         let entries = self.snapshot(ctx, &name, Mode::Bail, event.as_any(), &mut opts)?;
         let entries = filter_sync(&name, entries, opts.filter.take())?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let observed = observe_selection(ctx);
         let inv = Inv {
             bus: self,
             emitter: ctx,
@@ -1148,14 +1153,12 @@ impl EventBus {
             event,
             dispatch: self.dispatch_id(),
             origin: opts.origin,
-            #[cfg(feature = "observability")]
-            metrics: ctx.shared().metrics(),
         };
-        #[cfg(feature = "observability")]
-        if inv.metrics.is_some() {
-            return run_bail::<true>(&inv, &entries);
+        if observed {
+            run_bail::<true>(&inv, &entries)
+        } else {
+            run_bail::<false>(&inv, &entries)
         }
-        run_bail::<false>(&inv, &entries)
     }
 
     /// `waterfall`, synchronously (`waterfall(event).sync(terminal)`): the
@@ -1171,6 +1174,9 @@ impl EventBus {
         ctx.registration_preflight()?;
         let entries = self.snapshot(ctx, &name, Mode::Waterfall, event.as_any(), &mut opts)?;
         let entries = filter_sync(&name, entries, opts.filter.take())?;
+        if !entries.is_empty() {
+            observe_selection(ctx);
+        }
         let inv = Inv {
             bus: self,
             emitter: ctx,
@@ -1179,8 +1185,6 @@ impl EventBus {
             event,
             dispatch: self.dispatch_id(),
             origin: opts.origin,
-            #[cfg(feature = "observability")]
-            metrics: ctx.shared().metrics(),
         };
         SyncNext {
             inv: &inv,
@@ -1319,11 +1323,9 @@ impl EventBus {
                 event: call.payload.as_ref(),
                 dispatch: call.dispatch,
                 origin: call.origin,
-                #[cfg(feature = "observability")]
-                metrics: ctx.shared().metrics(),
             };
             #[cfg(feature = "observability")]
-            let observed = inv.metrics.is_some();
+            let observed = ctx.shared().metrics().is_some();
             #[cfg(not(feature = "observability"))]
             let observed = false;
             let out = match call.mode {
@@ -1342,8 +1344,6 @@ impl EventBus {
                         payload: call.payload.clone(),
                         dispatch: call.dispatch,
                         origin: call.origin,
-                        #[cfg(feature = "observability")]
-                        metrics: ctx.shared().metrics_arc(),
                     };
                     let next = AsyncNext::start(rest, Vec::new(), terminal);
                     if observed {
@@ -1398,11 +1398,9 @@ impl EventBus {
             event: call.payload.as_ref(),
             dispatch: call.dispatch,
             origin: call.origin,
-            #[cfg(feature = "observability")]
-            metrics: ctx.shared().metrics(),
         };
         #[cfg(feature = "observability")]
-        let observed = inv.metrics.is_some();
+        let observed = ctx.shared().metrics().is_some();
         #[cfg(not(feature = "observability"))]
         let observed = false;
         let out = match call.mode {
