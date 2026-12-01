@@ -228,18 +228,19 @@ final class Row: @unchecked Sendable {
         // The body runs in this one task and nowhere else: that is the
         // hand-over `Transferred` states.
         let handed = Transferred(body)
-        let task: Task<Void, Never> = Task {
-            do {
-                result.set(.success(try await handed.value()))
-            } catch {
-                result.set(.failure(error))
-            }
-        }
-        let id: Int = lock.withLock {
+        let (id, task) = try lock.withLock {
+            guard !cancelled else { throw CancellationError() }
             nextTask += 1
+            let task = Task {
+                do {
+                    try Task.checkCancellation()
+                    result.set(.success(try await handed.value()))
+                } catch {
+                    result.set(.failure(error))
+                }
+            }
             running[nextTask] = task
-            if cancelled { task.cancel() }
-            return nextTask
+            return (nextTask, task)
         }
         await withTaskCancellationHandler {
             await task.value
@@ -253,6 +254,10 @@ final class Row: @unchecked Sendable {
     /// Runs `body` until the row unloads (ctx.spawn).
     func spawn(_ body: @escaping () async throws -> Void) {
         lock.lock()
+        guard !cancelled else {
+            lock.unlock()
+            return
+        }
         nextTask += 1
         let id = nextTask
         let name = self.name
@@ -266,11 +271,18 @@ final class Row: @unchecked Sendable {
             }
         }
         spawned[id] = task
-        if cancelled { task.cancel() }
         lock.unlock()
         Task {
             await task.value
             self.lock.withLock { _ = self.spawned.removeValue(forKey: id) }
+        }
+    }
+
+    /// Closes admission before taking the tasks that still need cancellation.
+    func beginCancellation() -> [Task<Void, Never>] {
+        lock.withLock {
+            cancelled = true
+            return Array(running.values) + Array(spawned.values)
         }
     }
 
@@ -281,15 +293,13 @@ final class Row: @unchecked Sendable {
     func stop() async {
         let budget = settings.shutdownTimeout
         let started = DispatchTime.now().uptimeNanoseconds
-        let (tasks, waiting): ([Task<Void, Never>], Event?) = lock.withLock {
-            cancelled = true
-            let tasks = Array(running.values) + Array(spawned.values)
-            guard listening > 0 else { return (tasks, nil) }
+        for task in beginCancellation() { task.cancel() }
+        let waiting: Event? = lock.withLock {
+            guard listening > 0 else { return nil }
             let event = Event()
             idle.append(event)
-            return (tasks, event)
+            return event
         }
-        for task in tasks { task.cancel() }
         if let waiting {
             if await !waiting.wait(seconds: budget) {
                 Events.report("rutis: listeners of row \(name) still running after \(Events.seconds(budget))s; unloading anyway", to: settings.log)
@@ -917,18 +927,12 @@ final class Runtime: @unchecked Sendable {
             return row
         }
         guard let row else { return }
-        // Taken and cleared before awaiting: a cleanup that captures the
-        // row's context would otherwise form Row -> cleanup -> Ctx -> Row,
-        // and the row would outlive its unload even when a cleanup hangs.
-        let steps: [() async throws -> Void] = lock.withLock {
-            let steps = row.steps
-            row.steps = []
-            return steps
-        }
         flush()
         await row.stop()
         var errors: [Error] = []
-        for cleanup in steps.reversed() {
+        // Take one effect at a time. Session expiry can discard those which
+        // have not started, even if the current effect never returns.
+        while let cleanup = lock.withLock({ row.steps.popLast() }) {
             do { try await cleanup() } catch { errors.append(error) }
         }
         // Its cleanups may emit, or register listeners: both stop here (§7.1).
@@ -960,6 +964,33 @@ final class Runtime: @unchecked Sendable {
                        isolate: row.isolate, inject: row.inject, scope: row.scope)
     }
 
+    /// The connection is closing. Release registrations and cancel work for
+    /// every remaining row, including rows whose unload stack never started.
+    private func cancelRemainingRows() async {
+        let remaining = lock.withLock {
+            let remaining = Array(rows.values)
+            for row in remaining {
+                row.unloading = true
+                row.steps.removeAll()
+                row.pending.removeAll()
+            }
+            rows.removeAll()
+            byID.removeAll()
+            services.removeAll()
+            shared.removeAll()
+            slots.removeAll()
+            handles.removeAll()
+            return remaining
+        }
+        // Task.cancel() sets the flag and then runs arbitrary onCancel handlers
+        // synchronously. A handler may itself wait for App.stop() to return.
+        let tasks = remaining.flatMap { $0.beginCancellation() }.filter { !$0.isCancelled }
+        for task in tasks {
+            DispatchQueue.global().async { task.cancel() }
+        }
+        while tasks.contains(where: { !$0.isCancelled }) { await Task.yield() }
+    }
+
     /// Unloads every row, latest first. Whether every cleanup finished
     /// within `seconds` (nil: no deadline).
     @discardableResult
@@ -977,6 +1008,7 @@ final class Runtime: @unchecked Sendable {
         for row in ordered.reversed() {
             if let deadline, let seconds {
                 if DispatchTime.now() < deadline, await startUnload(row.key).wait(until: deadline) { continue }
+                await cancelRemainingRows()
                 settings.log("rutis: gave up the cleanups of row \(row.name) and those after it: they did not finish within \(Events.seconds(seconds))s")
                 return false
             }

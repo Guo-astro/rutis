@@ -114,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 What waiting on a mounted plugin waits for:
 
 - `view.await` (and `update`, `restart`) returns once the fiber has handled what was queued for it: its load, the update, the restart. A plugin whose `Deps` are not all there does not load: it stays `Pending`, and `view.await` returns `Ok(())` all the same, with the plugin not running.
-- To check startup, `view.running(limit).await` succeeds after `apply` completes. It returns the row's diagnostic immediately on failure or when a required service has no provider. The limit bounds the wait.
+- To check startup, `view.running(limit).await` succeeds after `apply` completes. It returns the row's diagnostic immediately if startup fails or if every unmet dependency has status `Missing`. If one service is missing and another provider is still loading, it keeps waiting for a state change or the deadline.
 - When the provider can register later, use `view.watch()`. Its receiver keeps the latest snapshot. Wait for `Active`, `Failed` or `Disposed` according to the host's lifecycle and read the failure from the snapshot. Use `tokio::time::timeout` if the host has a deadline. On expiry, `root.diagnostics()` identifies missing services.
 - A plugin still waiting after 10 seconds is reported once to the error sink: `ErrorKind::StillWaiting` names it and the services it misses (the default sink prints `printer: still waiting after 10s for app::Greeting: …`), and it goes on waiting. rutis's own plugins (transports, links, runtimes, the loader) are not reported: their own state says what they wait for. `root.report_waiting_after(Some(duration))` changes the delay for the whole tree, `None` turns it off ([dependency diagnostics](../core-features.en.md#dependency-diagnostics)).
 - Mounting order does not change the outcome: a consumer mounted before its provider waits for it. The example above mounts the provider first, so the consumer runs by the time `view.await` returns.
@@ -247,6 +247,8 @@ impl Calendar {
 
 root.provide(Calendar::new())?;    // that is all
 ```
+
+Generate `services.d.ts` with `rutis-host types <crate-dir> -o rows/services.d.ts`. Copy [service-reads.d.ts](../../examples/marked-services/rows/service-reads.d.ts) into the same `rows/` directory. A TypeScript row in that directory can then use the generated service names inside its `apply(ctx)`:
 
 ```ts
 import type { ServiceReads } from './service-reads.js'

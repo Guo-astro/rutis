@@ -114,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 等一个装上的插件，等的是什么：
 
 - `view.await`（以及 `update`、`restart`）在 fiber 处理完排给它的事（装载、这次更新、这次重启）后返回。`Deps` 没有到齐的插件不装载，停在 `Pending`，`view.await` 照样返回 `Ok(())`，插件并没有运行。
-- 要确认启动成功，调用 `view.running(limit).await`。它在 `apply` 完成后成功；启动失败或所需服务没有提供者时，立即返回该行诊断。期限是等待的上限。
+- 要确认启动成功，调用 `view.running(limit).await`。它在 `apply` 完成后成功。启动失败，或所有未满足的依赖都处于 `Missing` 时，它立即返回该行诊断。如果一项服务缺失，另一项的提供者还在装载，它会继续等到状态变化或期限到达。
 - 提供者可能稍后注册时，订阅 `view.watch()`。接收方保留最新快照；根据宿主生命周期等待 `Active`、`Failed` 或 `Disposed`，失败原因在快照中。宿主有期限时用 `tokio::time::timeout`，到期后从 `root.diagnostics()` 查看缺少的服务。
 - 等了 10 秒还在等的插件向错误汇集报告一次：`ErrorKind::StillWaiting` 写明插件和它缺的服务（默认的 sink 打印 `printer: still waiting after 10s for app::Greeting: …`），插件照常继续等。rutis 自己的插件（传输、链路、运行时、加载器）不报，它们在等什么看它们自己的状态。`root.report_waiting_after(Some(时长))` 改这个时间，对整棵树生效，`None` 不报（[依赖诊断](../core-features.md#依赖诊断)）。
 - 装的顺序不影响结果：先装的使用者会等后装的提供者。上面的例子先装提供者，所以 `view.await` 返回时使用者已经在运行。
@@ -247,6 +247,8 @@ impl Calendar {
 
 root.provide(Calendar::new())?;    // 就这些
 ```
+
+用 `rutis-host types <crate-dir> -o rows/services.d.ts` 生成声明，再将 [service-reads.d.ts](../../examples/marked-services/rows/service-reads.d.ts) 复制到同一个 `rows/` 目录。该目录下的 TypeScript 行就能在 `apply(ctx)` 中按生成的服务名读取服务：
 
 ```ts
 import type { ServiceReads } from './service-reads.js'

@@ -1878,7 +1878,8 @@ fn spawn_fiber_inner(
 /// been handled, not until the plugin runs: a plugin waiting for a
 /// dependency that is not there is `Pending`, and the await returns
 /// `Ok(())`. Use [`FiberView::running`] to check that it starts within a
-/// limit; this returns immediately if there is no provider. When a provider
+/// limit. A pending plugin returns an error immediately when every unmet
+/// dependency is missing a provider. When a provider
 /// may register later, subscribe with [`FiberView::watch`].
 pub struct FiberView {
     /// The plugin's identity.
@@ -1977,7 +1978,8 @@ impl FiberView {
     /// Wait until the plugin runs: `apply` is done. A failed start comes back at
     /// once, saying which step failed and in what words; a plugin that is still
     /// waiting comes back when `limit` passes, saying what it waits for — at
-    /// once when nothing provides any of it (#933,
+    /// once if every unmet dependency is missing its provider. A missing service
+    /// alongside a provider still loading can wait until the limit (#933,
     /// `docs/design-test-tool-errors-2026-11-03.md` §3.7).
     ///
     /// The words are the ones [`RuntimeDiagnostics`](crate::host::diagnostics::RuntimeDiagnostics)

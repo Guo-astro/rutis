@@ -11,16 +11,17 @@
 //! use std::path::Path;
 //! use rutis_host::{connect::SpawnPlugin, languages::{bun, go, node, python, swift}};
 //!
-//! let project = Path::new("app");
-//! let package = project.join("node_modules/@arcships/rutis-runtime");
+//! let project = std::env::current_dir()?.join("app");
+//! let packages = project.join("node_modules/@arcships");
 //! let binary = project.join("plugin");
 //! let _runtimes = [
-//!     SpawnPlugin::new("node", node::launcher(&package), project.join("package.json")),
-//!     SpawnPlugin::new("py", python::launcher(project), project),
-//!     SpawnPlugin::new("go", go::launcher(&binary, project), project),
-//!     SpawnPlugin::new("swift", swift::launcher(&binary, project), project),
-//!     SpawnPlugin::new("bun", bun::launcher(Path::new("bun"), &package, project), project),
+//!     SpawnPlugin::new("node", node::launcher(&packages.join("rutis-runtime")), project.join("package.json")),
+//!     SpawnPlugin::new("py", python::launcher(&project), &project),
+//!     SpawnPlugin::new("go", go::launcher(&binary, &project), &project),
+//!     SpawnPlugin::new("swift", swift::launcher(&binary, &project), &project),
+//!     SpawnPlugin::new("bun", bun::launcher(Path::new("bun"), &packages.join("rutis-bun"), &project), &project),
 //! ];
+//! # Ok::<(), std::io::Error>(())
 //! ```
 
 pub mod call;

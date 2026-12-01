@@ -2,7 +2,7 @@
 
 [English](design-rc-api-2026-12-01.en.md)
 
-状态：定稿，2026-12-01。基线为 v0.25.1。关联 [#1475](https://github.com/arcships/rutis/issues/1475) 和 #1485–#1490。
+状态：定稿，2026-12-01。本次复核补充了超时取消、可运行的 launcher 与 TypeScript 示例，以及混合依赖的等待行为。基线为 v0.25.1。关联 [#1475](https://github.com/arcships/rutis/issues/1475) 和 #1485–#1490。
 
 ## 现状
 
@@ -10,7 +10,7 @@ Swift 两个各耗时 620 ms 的清理，在 0.9 秒的停机预算下耗时 1.2
 
 ## 决策与规则
 
-1. Swift 从开始清理会话起用单调时钟计一次时，按装载逆序清理。到期后放弃等待正在执行的清理，跳过后续行，关闭连接。Kotlin 已共用这段预算。逐行重新计时会把停机时间成倍拉长。
+1. Swift 从开始清理会话起用单调时钟计一次时，按装载逆序清理。到期时卸下剩余行，移除它们的注册，取消监听任务和 `ctx.spawn` 任务，丢弃尚未开始的 effect，再关闭连接。正在执行的 effect 可以稍后完成。Kotlin 已共用这段预算。逐行重新计时会把停机时间成倍拉长。
 2. 承诺现有 `connect::SpawnPlugin` 与 `languages::{node,python,go,swift,bun}::launcher`（每种语言一个函数）的路径和调用签名。运行时发现和 CLI 配置留给宿主实现。另建工厂会让旧宿主迁移。
 3. 支持已记录的 Kotlin 作者 API，以及 KSP 生成代码、独立测试 SDK 实际依赖的接口。完整保留 JVM 和 Android 的 ABI 清单。`internal.Counter`、`internal.Queue` 等实现类维持目前可见性；此时隐藏会影响外部源码。
 4. Rust 保留现有等待方法和错误分类。等已提交的工作用句柄本身，确认插件已启动用 `running(limit)`，等待未来出现的提供者用 `watch()`。Dim 在测试里断言启动，在会话结束时订阅状态。这两条路径均能用现有接口表达。
@@ -25,10 +25,10 @@ Swift 两个各耗时 620 ms 的清理，在 0.9 秒的停机预算下耗时 1.2
   rutis: gave up the cleanups of row alpha and those after it: they did not finish within 1s
   ```
 
-- **Rust 嵌入宿主。** 现有 `rutis_host::languages::go::launcher` 等导入继续编译。服务尚无提供者时，`(&view).await` 可以返回 `Ok(())`，状态为 `Pending`；`view.running(limit)` 立即返回行诊断。服务类型为 `rutis_api_review_probe::Missing` 的例子输出 `Consumer: waiting for rutis_api_review_probe::Missing (service missing)`。注册服务后同一句柄可以进入 `Active`。
+- **Rust 嵌入宿主。** 现有 `rutis_host::languages::go::launcher` 等导入继续编译。只有一个必需服务且尚无提供者时，`(&view).await` 可以返回 `Ok(())`，状态为 `Pending`；`view.running(limit)` 立即返回行诊断。服务类型为 `rutis_api_review_probe::Missing` 的例子输出 `Consumer: waiting for rutis_api_review_probe::Missing (service missing)`。注册服务后同一句柄可以进入 `Active`。处于 `Pending` 的行在所有未满足的依赖均为 `Missing` 时立即返回诊断。如果另一个提供者仍在装载，等待可以持续到期限。
 - **插件作者。** 在带类型的示例中，`services.use('calendar')` 返回 Calendar。拼错调用时 TypeScript 6.0.3 在该处报告 `TS2345: Argument of type '"calender"' is not assignable to parameter of type '"calendar"'.`。改正服务名即可。直接使用未检查的可选结果仍会收到 TypeScript 的 possibly undefined 诊断。Kotlin 源码、生成的适配器和旧客户端继续使用原声明。
 - **部署者。** CLI 输出和会话协议兼容。调用方只需要理解已有的预算和服务名。
 
 ## 兼容、迁移与验收
 
-多个清理合计耗时过长的 App 可以缩短清理或增大共用预算。其他五项保留既有写法和二进制入口。对端协商沿用现有协议。#1485 从 App 停机覆盖成功与超时，#1486 编译五种调用，#1487 核对旧 Kotlin/Java/KSP 调用方和 Android/JVM ABI，#1488 验证迟到的提供者，#1489 编译正确键、错拼、可选和动态调用，#1490 用既有监听测试守住日志。
+多个清理合计耗时过长的 App 可以缩短清理或增大共用预算。其他五项保留既有写法和二进制入口。对端协商沿用现有协议。#1485 从 App 停机覆盖成功与超时，#1486 编译五种调用，并从项目的包安装目录启动 Node 和 Bun，#1487 核对旧 Kotlin/Java/KSP 调用方和 Android/JVM ABI，#1488 验证提供者迟到及依赖同时缺失和装载中的情形，#1489 编译正确键、错拼、可选和动态调用，#1490 用既有监听测试守住日志。

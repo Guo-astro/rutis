@@ -105,8 +105,30 @@ struct AppTests {
             let address = try listener.start { host.serve($0) }
             defer { listener.stop() }
             let lines = Lines()
+            let (signals, pulse) = AsyncStream<Void>.makeStream()
+            let stopReturned = DispatchSemaphore(value: 0)
+            let first = SavedCtx()
             let definitions = ["first", "alpha", "beta"].map { name in
                 Rutis.define(Plugin(name: name) { ctx in
+                    if name == "first" {
+                        first.ctx = ctx
+                        ctx.spawn {
+                            await withTaskCancellationHandler {
+                                lines.add("worker started")
+                                for await _ in signals { lines.add("worker received signal") }
+                                lines.add(Task.isCancelled ? "worker cancelled" : "worker ended")
+                            } onCancel: {
+                                if slow {
+                                    // Even a synchronous cancellation handler may outlive the budget.
+                                    let returned = stopReturned.wait(timeout: .now() + 5)
+                                    lines.add(returned == .success ? "stop returned" : "stop blocked")
+                                }
+                            }
+                        }
+                    }
+                    if name == "alpha" {
+                        ctx.effect { lines.add("remaining alpha effect") }
+                    }
                     ctx.effect {
                         // Individually within 1 s, together over it. Assert the outcome rather than a wall-time limit.
                         if slow && name != "first" { try await Task.sleep(for: .milliseconds(650)) }
@@ -119,7 +141,20 @@ struct AppTests {
                                servicesOnly: true, shutdownTimeout: 1, log: { lines.add($0) })
             try await app.start()
             try await waitFor("the last installed plugin") { lines.all.contains("installed beta") && lines.all.contains("installed alpha") }
+            try await waitFor("the worker") { lines.all.contains("worker started") }
             await app.stop()
+            stopReturned.signal()
+            pulse.yield(())
+            pulse.finish()
+            try await waitFor("the worker to exit") { lines.all.contains("worker cancelled") || lines.all.contains("worker ended") }
+            if slow {
+                try await waitFor("the cancellation handler") { lines.all.contains("stop returned") || lines.all.contains("stop blocked") }
+                XCTAssertTrue(lines.all.contains("stop returned"))
+            }
+            XCTAssertTrue(lines.all.contains("worker cancelled"))
+            XCTAssertFalse(lines.all.contains("worker received signal"))
+            try XCTUnwrap(first.ctx).effect { }
+            XCTAssertTrue(lines.all.contains("rutis: row first is not active: cleanup is not registered"))
             try await waitFor("the closed connection") { host.peer?.error != nil }
             let timeout = "rutis: gave up the cleanups of row alpha and those after it: they did not finish within 1s"
             XCTAssertEqual(lines.all.contains(timeout), slow, "\(lines.all)")
@@ -127,6 +162,7 @@ struct AppTests {
             try await waitFor("the cleanups") { lines.all.contains("finished alpha") }
             let completed = slow ? ["finished beta", "finished alpha"] : ["finished beta", "finished alpha", "finished first"]
             XCTAssertEqual(lines.all.filter { $0.hasPrefix("finished ") }, completed)
+            XCTAssertEqual(lines.all.contains("remaining alpha effect"), !slow)
         }
     }
 
