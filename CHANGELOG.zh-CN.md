@@ -4,6 +4,12 @@
 
 rutis 的所有包用同一个版本号。每个版本的完整说明在 [docs/releases](docs/releases)，中英两份；[GitHub 发布页](https://github.com/arcships/rutis/releases)上是同样的说明。跨次版本升级前，先看那个版本的迁移指南（说明里有链接）。
 
+## 尚未发布
+
+Swift App 停机按装载逆序清理，所有插件共用 `shutdownTimeout`。多个慢清理需要更长时间的应用可以调高该预算。[#1485](https://github.com/arcships/rutis/issues/1485)
+
+## 已发布版本
+
 | 版本 | 日期 | 变化 | 说明 |
 | --- | --- | --- | --- |
 | 0.25.1 | 2026-12-01 | Swift/Kotlin 双 App 纯服务互调，修复 Rust 宿主死锁与 npm 启动器停机问题，修正插件模板和指南 | [English](docs/releases/0.25.1.en.md) · [中文](docs/releases/0.25.1.md) |
