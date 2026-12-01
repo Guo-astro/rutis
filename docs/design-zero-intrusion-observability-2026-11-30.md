@@ -107,7 +107,7 @@ build_id + CodeSiteId -> package / symbol / file / line
 
 ### 3.1 记录边界
 
-- `EventDispatch/Admission` 在 `emit` 被接纳后记录一次；拒绝的 `emit` 记录固定 `error`，不记录事件内容。`parallel`、`serial`、`waterfall` 的 admission 尚未接入。
+- `EventDispatch/Admission` 对选中至少一个 listener 的 `emit` 记一次计数；空 `emit` 在检查 metrics 之前返回，第一版不记录 admission 时延。`parallel`、`serial`、`waterfall` 的 admission 尚未接入。
 - `EventDispatch/Selection` 只记录非空选择的次数和结果；选择时延当前不记录，避免空 dispatch 在 mode=`off` 时也做观测判断。
 - `EventDispatch/Listener` 在 listener 开始和结束边界记录；第一版把成功记为 `ok`、panic/错误/取消记为 `error`，`cancelled`、`timeout`、`unknown` 已保留但尚未细分。
 - `ServiceCall/Lookup` 只记录 lookup 结果类别；服务类型的内部 `TypeKey` 不向快照输出。

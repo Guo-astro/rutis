@@ -32,7 +32,7 @@ use crate::fiber::PluginId;
 use crate::key::EventKey;
 #[cfg(feature = "observability")]
 use crate::observability::{
-    outcome_of, OperationId, OutcomeCode, Phase, SITE_EVENT_ADMISSION, SITE_EVENT_SELECTION,
+    OperationId, OutcomeCode, Phase, SITE_EVENT_ADMISSION, SITE_EVENT_SELECTION,
 };
 use crate::{BoxFuture, Disposer, Effect};
 
@@ -69,6 +69,36 @@ fn observe_selection(ctx: &Ctx) -> bool {
 
 #[cfg(not(feature = "observability"))]
 fn observe_selection(_: &Ctx) -> bool {
+    false
+}
+
+/// The `emit` admission and selection counters, for an emit that selected at
+/// least one listener. Both are count-only in the first version, so an empty
+/// emit pays no observability branch at all.
+#[cfg(feature = "observability")]
+fn observe_emit(ctx: &Ctx) -> bool {
+    match ctx.shared().metrics() {
+        Some(metrics) => {
+            metrics.count(
+                OperationId::EventDispatch,
+                Phase::Admission,
+                SITE_EVENT_ADMISSION,
+                OutcomeCode::Ok,
+            );
+            metrics.count(
+                OperationId::EventDispatch,
+                Phase::Selection,
+                SITE_EVENT_SELECTION,
+                OutcomeCode::Ok,
+            );
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(not(feature = "observability"))]
+fn observe_emit(_: &Ctx) -> bool {
     false
 }
 
@@ -830,17 +860,6 @@ impl EventBus {
         payload: Payload,
         opts: Opts,
     ) -> Result<tokio::sync::oneshot::Receiver<()>, Error> {
-        #[cfg(feature = "observability")]
-        if let Some(metrics) = ctx.shared().metrics() {
-            let sample = metrics.start(
-                OperationId::EventDispatch,
-                Phase::Admission,
-                SITE_EVENT_ADMISSION,
-            );
-            let result = self.emit_erased_inner(ctx, name, payload, opts);
-            sample.finish(outcome_of(result.is_ok()));
-            return result;
-        }
         self.emit_erased_inner(ctx, name, payload, opts)
     }
 
@@ -893,7 +912,11 @@ impl EventBus {
             }
             Selected::from_vec(entries)
         };
-        let observed = observe_selection(ctx);
+        if entries.is_empty() {
+            let _ = started.send(());
+            return Ok(receiver);
+        }
+        let observed = observe_emit(ctx);
         let owned = Arc::new(OwnedInv {
             bus: self.clone(),
             emitter: ctx.clone(),

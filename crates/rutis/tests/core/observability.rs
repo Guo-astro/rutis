@@ -131,6 +131,9 @@ async fn metrics_records_events_services_and_apply() {
 #[tokio::test]
 async fn metrics_records_emit_admission() {
     let root = root(InstrumentMode::Metrics);
+    let _listener = root
+        .on::<Ping>(|_, _| async { Ok(None) })
+        .expect("register a listener");
     root.emit(Ping(1)).expect("admit the emit");
 
     let snapshot = root.observability_snapshot();
