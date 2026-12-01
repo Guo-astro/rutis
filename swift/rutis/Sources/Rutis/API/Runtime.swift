@@ -964,7 +964,7 @@ final class Runtime: @unchecked Sendable {
     /// within `seconds` (nil: no deadline).
     @discardableResult
     func dispose(within seconds: Double? = nil) async -> Bool {
-        let deadline = seconds.map { ContinuousClock.now + .seconds(max(0, $0)) }
+        let deadline = seconds.map { DispatchTime.now() + max(0, $0) }
         let ordered = lock.withLock { rows.values.sorted { $0.order < $1.order } }
         func startUnload(_ key: String) -> Event {
             let done = Event()
@@ -976,7 +976,7 @@ final class Runtime: @unchecked Sendable {
         }
         for row in ordered.reversed() {
             if let deadline, let seconds {
-                if ContinuousClock.now < deadline, await startUnload(row.key).wait(until: deadline) { continue }
+                if DispatchTime.now() < deadline, await startUnload(row.key).wait(until: deadline) { continue }
                 settings.log("rutis: gave up the cleanups of row \(row.name) and those after it: they did not finish within \(Events.seconds(seconds))s")
                 return false
             }

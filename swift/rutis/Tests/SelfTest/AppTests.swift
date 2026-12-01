@@ -105,11 +105,11 @@ struct AppTests {
             let address = try listener.start { host.serve($0) }
             defer { listener.stop() }
             let lines = Lines()
-            let definitions = ["alpha", "beta"].map { name in
+            let definitions = ["first", "alpha", "beta"].map { name in
                 Rutis.define(Plugin(name: name) { ctx in
                     ctx.effect {
                         // Individually within 1 s, together over it. Assert the outcome rather than a wall-time limit.
-                        if slow { try await Task.sleep(for: .milliseconds(650)) }
+                        if slow && name != "first" { try await Task.sleep(for: .milliseconds(650)) }
                         lines.add("finished " + name)
                     }
                     lines.add("installed " + name)
@@ -118,14 +118,15 @@ struct AppTests {
             let app = RutisApp(plugins: definitions, connect: address, id: "pad", token: "secret",
                                servicesOnly: true, shutdownTimeout: 1, log: { lines.add($0) })
             try await app.start()
-            try await waitFor("both installed plugins") { lines.all.contains("installed beta") && lines.all.contains("installed alpha") }
+            try await waitFor("the last installed plugin") { lines.all.contains("installed beta") && lines.all.contains("installed alpha") }
             await app.stop()
             try await waitFor("the closed connection") { host.peer?.error != nil }
             let timeout = "rutis: gave up the cleanups of row alpha and those after it: they did not finish within 1s"
             XCTAssertEqual(lines.all.contains(timeout), slow, "\(lines.all)")
             // A detached cleanup may complete after stop. Wait for it before leaving the test.
             try await waitFor("the cleanups") { lines.all.contains("finished alpha") }
-            XCTAssertEqual(lines.all.filter { $0.hasPrefix("finished ") }, ["finished beta", "finished alpha"])
+            let completed = slow ? ["finished beta", "finished alpha"] : ["finished beta", "finished alpha", "finished first"]
+            XCTAssertEqual(lines.all.filter { $0.hasPrefix("finished ") }, completed)
         }
     }
 
