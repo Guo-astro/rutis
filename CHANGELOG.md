@@ -4,11 +4,13 @@
 
 Every rutis package shares one version number. Each release has full notes in [docs/releases](docs/releases), in English and Chinese; the same notes are on the [GitHub releases](https://github.com/arcships/rutis/releases) page. Before upgrading across a minor version, read that version's migration guide (linked from its notes).
 
-## Unreleased
+## 0.25.2
 
 Swift App shutdown now shares `shutdownTimeout` across plugin cleanups in reverse load order. Apps that need more time for several slow cleanups can raise this budget. [#1485](https://github.com/arcships/rutis/issues/1485)
 
 Kotlin apps now release each completed run and its connection after stopping. Concurrent calls to `RutisApp.stop()` stop the connection once. [#1475](https://github.com/arcships/rutis/issues/1475)
+
+[Release notes](docs/releases/0.25.2.en.md)
 
 ## Releases
 
