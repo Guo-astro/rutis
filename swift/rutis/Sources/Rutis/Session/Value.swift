@@ -262,10 +262,14 @@ package final class Waiters: Sendable {
 
     /// Waits at most `seconds`; whether it is done.
     func wait(seconds: Double) async -> Bool {
+        await wait(until: .now + .seconds(max(0, seconds)))
+    }
+
+    func wait(until deadline: ContinuousClock.Instant) async -> Bool {
         if isDone { return true }
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.wait() }
-            group.addTask { try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1e9)) }
+            group.addTask { try? await Task.sleep(until: deadline, clock: .continuous) }
             await group.next()
             group.cancelAll()
         }
@@ -324,6 +328,8 @@ package final class Event: Sendable {
 
     /// Waits at most `seconds`; whether it fired.
     package func wait(seconds: Double) async -> Bool { await waiters.wait(seconds: seconds) }
+
+    func wait(until deadline: ContinuousClock.Instant) async -> Bool { await waiters.wait(until: deadline) }
 
     /// Blocks the calling thread until `body` returns (never from a task).
     package static func blockUntil(_ body: @escaping @Sendable () async -> Void) {

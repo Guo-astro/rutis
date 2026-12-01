@@ -104,6 +104,7 @@ nonisolated(unsafe) private let everywhere: [(String, () async throws -> Void)] 
     ("PluginValueTests.aDefinitionGoesHomeAsItself", { try await PluginValueTests().aDefinitionGoesHomeAsItself() }),
     ("PluginValueTests.aDefinitionHandedToATestDoubleLoads", { try await PluginValueTests().aDefinitionHandedToATestDoubleLoads() }),
     ("PluginValueTests.aTestDoubleHandsADefinitionBack", { try await PluginValueTests().aTestDoubleHandsADefinitionBack() }),
+    ("AppTests.sessionCleanupsShareOneBudget", { try await AppTests().sessionCleanupsShareOneBudget() }),
     ("AppTests.servicesOnlyListenerAcceptsANewSessionAfterAMismatch", { try await AppTests().servicesOnlyListenerAcceptsANewSessionAfterAMismatch() }),
     ("AppTests.servicesOnlyInstallsBeforeTheOfferAndBuffersTheExport", { try await AppTests().servicesOnlyInstallsBeforeTheOfferAndBuffersTheExport() }),
     ("AppTests.servicesOnlyRefusesAnOrdinaryGreetingBeforeInstalling", { try await AppTests().servicesOnlyRefusesAnOrdinaryGreetingBeforeInstalling() }),

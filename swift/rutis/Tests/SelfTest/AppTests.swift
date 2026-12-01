@@ -97,6 +97,38 @@ final class Lines: @unchecked Sendable {
 }
 
 struct AppTests {
+    func sessionCleanupsShareOneBudget() async throws {
+        for slow in [false, true] {
+            let host = FakeHost(servicesOnly: true)
+            let listener = try WebSocketListener("ws://127.0.0.1:0/rutis", protocol: "rutis.\(endpointProtocol)",
+                                                 token: "secret", identity: { throw ChannelError("no TLS") })
+            let address = try listener.start { host.serve($0) }
+            defer { listener.stop() }
+            let lines = Lines()
+            let definitions = ["alpha", "beta"].map { name in
+                Rutis.define(Plugin(name: name) { ctx in
+                    ctx.effect {
+                        // Individually within 1 s, together over it. Assert the outcome rather than a wall-time limit.
+                        if slow { try await Task.sleep(for: .milliseconds(650)) }
+                        lines.add("finished " + name)
+                    }
+                    lines.add("installed " + name)
+                })
+            }
+            let app = RutisApp(plugins: definitions, connect: address, id: "pad", token: "secret",
+                               servicesOnly: true, shutdownTimeout: 1, log: { lines.add($0) })
+            try await app.start()
+            try await waitFor("both installed plugins") { lines.all.contains("installed beta") && lines.all.contains("installed alpha") }
+            await app.stop()
+            try await waitFor("the closed connection") { host.peer?.error != nil }
+            let timeout = "rutis: gave up the cleanups of row alpha and those after it: they did not finish within 1s"
+            XCTAssertEqual(lines.all.contains(timeout), slow, "\(lines.all)")
+            // A detached cleanup may complete after stop. Wait for it before leaving the test.
+            try await waitFor("the cleanups") { lines.all.contains("finished alpha") }
+            XCTAssertEqual(lines.all.filter { $0.hasPrefix("finished ") }, ["finished beta", "finished alpha"])
+        }
+    }
+
     func servicesOnlyListenerAcceptsANewSessionAfterAMismatch() async throws {
         let lines = Lines()
         let saved = SavedCtx()

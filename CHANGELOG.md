@@ -4,6 +4,12 @@
 
 Every rutis package shares one version number. Each release has full notes in [docs/releases](docs/releases), in English and Chinese; the same notes are on the [GitHub releases](https://github.com/arcships/rutis/releases) page. Before upgrading across a minor version, read that version's migration guide (linked from its notes).
 
+## Unreleased
+
+Swift App shutdown now shares `shutdownTimeout` across plugin cleanups in reverse load order. Apps that need more time for several slow cleanups can raise this budget. [#1485](https://github.com/arcships/rutis/issues/1485)
+
+## Releases
+
 | Version | Date | What changed | Notes |
 | --- | --- | --- | --- |
 | 0.25.1 | 2026-12-01 | Two-app service calls in Swift and Kotlin, Rust host deadlock and npm launcher shutdown fixes, corrected plugin templates and guides | [English](docs/releases/0.25.1.en.md) · [中文](docs/releases/0.25.1.md) |
