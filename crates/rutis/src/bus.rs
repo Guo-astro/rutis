@@ -30,9 +30,77 @@ use crate::events::{
 };
 use crate::fiber::PluginId;
 use crate::key::EventKey;
+#[cfg(feature = "observability")]
+use crate::observability::{
+    OperationId, OutcomeCode, Phase, SITE_EVENT_ADMISSION, SITE_EVENT_SELECTION,
+};
 use crate::{BoxFuture, Disposer, Effect};
 
 type Watcher = Arc<dyn Fn(&TableChange) + Send + Sync>;
+
+#[cfg(feature = "observability")]
+fn remote_site() -> u32 {
+    crate::observability::SITE_REMOTE_LISTENER
+}
+
+#[cfg(not(feature = "observability"))]
+fn remote_site() -> u32 {
+    0
+}
+
+/// Count one non-empty selection, and say whether listener calls should be
+/// timed. Empty dispatches return before this check, so their hot path has no
+/// observability branch at all.
+#[cfg(feature = "observability")]
+fn observe_selection(ctx: &Ctx) -> bool {
+    match ctx.shared().metrics() {
+        Some(metrics) => {
+            metrics.count(
+                OperationId::EventDispatch,
+                Phase::Selection,
+                SITE_EVENT_SELECTION,
+                OutcomeCode::Ok,
+            );
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(not(feature = "observability"))]
+fn observe_selection(_: &Ctx) -> bool {
+    false
+}
+
+/// The `emit` admission and selection counters, for an emit that selected at
+/// least one listener. Both are count-only in the first version, so an empty
+/// emit pays no observability branch at all.
+#[cfg(feature = "observability")]
+fn observe_emit(ctx: &Ctx) -> bool {
+    match ctx.shared().metrics() {
+        Some(metrics) => {
+            metrics.count(
+                OperationId::EventDispatch,
+                Phase::Admission,
+                SITE_EVENT_ADMISSION,
+                OutcomeCode::Ok,
+            );
+            metrics.count(
+                OperationId::EventDispatch,
+                Phase::Selection,
+                SITE_EVENT_SELECTION,
+                OutcomeCode::Ok,
+            );
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(not(feature = "observability"))]
+fn observe_emit(_: &Ctx) -> bool {
+    false
+}
 
 /// A test hook called after a dispatch selected its listeners (feature
 /// `testing`).
@@ -436,7 +504,10 @@ impl EventBus {
         opts: EventOptions,
         remote: Option<(ListenerInfo, u64)>,
         label: &str,
+        code_site: u32,
     ) -> Result<Disposer, Error> {
+        #[cfg(not(feature = "observability"))]
+        let _ = code_site;
         ctx.registration_preflight()?;
         if !Arc::ptr_eq(&self.core, &ctx.events().core) {
             return Err(ErrorKind::Validation {
@@ -494,6 +565,8 @@ impl EventBus {
                     withdrawn: Default::default(),
                     claimed: Default::default(),
                     calls: AtomicU64::new(0),
+                    #[cfg(feature = "observability")]
+                    code_site,
                 });
                 state.table.insert(entry.clone());
                 *pending = bus.enqueue(&state, vec![TableChange::Added(entry.table_entry())]);
@@ -541,6 +614,7 @@ impl EventBus {
             options,
             Some((info, origin)),
             "remote event listener",
+            remote_site(),
         )
     }
 
@@ -661,8 +735,20 @@ impl EventBus {
     }
 
     /// [`snapshot`](Self::snapshot), selecting with `select`.
-    #[cfg_attr(not(feature = "testing"), allow(unused_variables))]
     fn snapshot_with<T>(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        mode: Mode,
+        event: &(dyn std::any::Any + Send + Sync),
+        opts: &mut Opts,
+        select: impl FnOnce(&mut Table) -> T,
+    ) -> Result<T, Error> {
+        self.snapshot_with_inner(ctx, name, mode, event, opts, select)
+    }
+
+    #[cfg_attr(not(feature = "testing"), allow(unused_variables))]
+    fn snapshot_with_inner<T>(
         &self,
         ctx: &Ctx,
         name: &str,
@@ -772,6 +858,16 @@ impl EventBus {
         ctx: &Ctx,
         name: Arc<str>,
         payload: Payload,
+        opts: Opts,
+    ) -> Result<tokio::sync::oneshot::Receiver<()>, Error> {
+        self.emit_erased_inner(ctx, name, payload, opts)
+    }
+
+    fn emit_erased_inner(
+        &self,
+        ctx: &Ctx,
+        name: Arc<str>,
+        payload: Payload,
         mut opts: Opts,
     ) -> Result<tokio::sync::oneshot::Receiver<()>, Error> {
         let (started, receiver) = tokio::sync::oneshot::channel();
@@ -816,6 +912,11 @@ impl EventBus {
             }
             Selected::from_vec(entries)
         };
+        if entries.is_empty() {
+            let _ = started.send(());
+            return Ok(receiver);
+        }
+        let observed = observe_emit(ctx);
         let owned = Arc::new(OwnedInv {
             bus: self.clone(),
             emitter: ctx.clone(),
@@ -875,6 +976,7 @@ impl EventBus {
             // ends with the dispatch, no earlier than the calls it covers.
             let listeners = before.len() + entries.base().len() + after.len();
             let mut flight = DispatchFlight::new(owned.dispatch, listeners);
+
             for entry in before.iter().chain(entries.base()).chain(after.iter()) {
                 // A synchronous listener runs here instead of through a future
                 // the emit polls to completion at once: building and polling
@@ -884,7 +986,12 @@ impl EventBus {
                         continue;
                     }
                     let inv = owned.inv();
-                    if let Err(error) = run::call_sync_listener(entry, &**listener, &inv) {
+                    let result = if observed {
+                        run::call_sync_listener::<true>(entry, &**listener, &inv)
+                    } else {
+                        run::call_sync_listener::<false>(entry, &**listener, &inv)
+                    };
+                    if let Err(error) = result {
                         run::report_listener(&owned.emitter, &owned.name, entry, error);
                     }
                     continue;
@@ -894,12 +1001,21 @@ impl EventBus {
                 let Some(call_flight) = owned.bus.start_alone(entry) else {
                     continue;
                 };
-                let call = run::emit_call(
-                    owned.clone(),
-                    entry.clone(),
-                    call_flight,
-                    Some(ticket.clone()),
-                );
+                let call: BoxFuture<'_, ()> = if observed {
+                    Box::pin(run::emit_call::<true>(
+                        owned.clone(),
+                        entry.clone(),
+                        call_flight,
+                        Some(ticket.clone()),
+                    ))
+                } else {
+                    Box::pin(run::emit_call::<false>(
+                        owned.clone(),
+                        entry.clone(),
+                        call_flight,
+                        Some(ticket.clone()),
+                    ))
+                };
                 if let Started::Pending(rest) = first_poll(call).await {
                     crate::sync::spawn(&spawn_handle, rest);
                 }
@@ -938,6 +1054,7 @@ impl EventBus {
             if entries.is_empty() {
                 return Ok(());
             }
+            let observed = observe_selection(ctx);
             let owned = Arc::new(OwnedInv {
                 bus: bus.clone(),
                 emitter: ctx.clone(),
@@ -947,7 +1064,11 @@ impl EventBus {
                 dispatch: bus.dispatch_id(),
                 origin: opts.origin,
             });
-            run_parallel(owned, entries, ctx.handle()).await
+            if observed {
+                run_parallel::<true>(owned, entries, ctx.handle()).await
+            } else {
+                run_parallel::<false>(owned, entries, ctx.handle()).await
+            }
         })
     }
 
@@ -962,6 +1083,10 @@ impl EventBus {
         Box::pin(async move {
             let entries = bus.snapshot(ctx, &name, Mode::Serial, &**payload.arc(), &mut opts)?;
             let entries = filter_any(&name, entries, opts.filter.take()).await?;
+            if entries.is_empty() {
+                return Ok(None);
+            }
+            let observed = observe_selection(ctx);
             let inv = Inv {
                 bus: &bus,
                 emitter: ctx,
@@ -971,7 +1096,11 @@ impl EventBus {
                 dispatch: bus.dispatch_id(),
                 origin: opts.origin,
             };
-            run_serial(&inv, &entries).await
+            if observed {
+                run_serial::<true>(&inv, &entries).await
+            } else {
+                run_serial::<false>(&inv, &entries).await
+            }
         })
     }
 
@@ -1007,6 +1136,7 @@ impl EventBus {
                 };
                 return terminal.call(&inv).await;
             }
+            observe_selection(ctx);
             let inv = OwnedInv {
                 bus,
                 emitter: ctx.clone(),
@@ -1030,6 +1160,10 @@ impl EventBus {
         ctx.registration_preflight()?;
         let entries = self.snapshot(ctx, &name, Mode::Bail, event.as_any(), &mut opts)?;
         let entries = filter_sync(&name, entries, opts.filter.take())?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let observed = observe_selection(ctx);
         let inv = Inv {
             bus: self,
             emitter: ctx,
@@ -1039,7 +1173,11 @@ impl EventBus {
             dispatch: self.dispatch_id(),
             origin: opts.origin,
         };
-        run_bail(&inv, &entries)
+        if observed {
+            run_bail::<true>(&inv, &entries)
+        } else {
+            run_bail::<false>(&inv, &entries)
+        }
     }
 
     /// `waterfall`, synchronously (`waterfall(event).sync(terminal)`): the
@@ -1055,6 +1193,9 @@ impl EventBus {
         ctx.registration_preflight()?;
         let entries = self.snapshot(ctx, &name, Mode::Waterfall, event.as_any(), &mut opts)?;
         let entries = filter_sync(&name, entries, opts.filter.take())?;
+        if !entries.is_empty() {
+            observe_selection(ctx);
+        }
         let inv = Inv {
             bus: self,
             emitter: ctx,
@@ -1202,6 +1343,10 @@ impl EventBus {
                 dispatch: call.dispatch,
                 origin: call.origin,
             };
+            #[cfg(feature = "observability")]
+            let observed = ctx.shared().metrics().is_some();
+            #[cfg(not(feature = "observability"))]
+            let observed = false;
             let out = match call.mode {
                 Mode::Waterfall => {
                     let terminal: Box<dyn ErasedTerminal + Send> = match call.next {
@@ -1220,12 +1365,22 @@ impl EventBus {
                         origin: call.origin,
                     };
                     let next = AsyncNext::start(rest, Vec::new(), terminal);
-                    run::call_async(&entry, &inv, Some(next)).await
+                    if observed {
+                        run::call_async::<true>(&entry, &inv, Some(next)).await
+                    } else {
+                        run::call_async::<false>(&entry, &inv, Some(next)).await
+                    }
                 }
                 Mode::Bail => Err(Error::from(ErrorKind::Validation {
                     issues: vec!["bail is synchronous: use invoke_entry_sync".to_owned()],
                 })),
-                _ => run::call_async(&entry, &inv, None).await,
+                _ => {
+                    if observed {
+                        run::call_async::<true>(&entry, &inv, None).await
+                    } else {
+                        run::call_async::<false>(&entry, &inv, None).await
+                    }
+                }
             };
             drop(flight);
             match (call.mode, out) {
@@ -1263,8 +1418,18 @@ impl EventBus {
             dispatch: call.dispatch,
             origin: call.origin,
         };
+        #[cfg(feature = "observability")]
+        let observed = ctx.shared().metrics().is_some();
+        #[cfg(not(feature = "observability"))]
+        let observed = false;
         let out = match call.mode {
-            Mode::Bail => run::call_sync(&entry, &inv, None),
+            Mode::Bail => {
+                if observed {
+                    run::call_sync::<true>(&entry, &inv, None)
+                } else {
+                    run::call_sync::<false>(&entry, &inv, None)
+                }
+            }
             mode => Err(Error::from(ErrorKind::Validation {
                 issues: vec![format!("{mode} is asynchronous: use invoke_entry")],
             })),

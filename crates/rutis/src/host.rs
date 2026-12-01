@@ -32,6 +32,16 @@ use crate::effect::Disposer;
 use crate::error::Error;
 use crate::Ctx;
 
+/// Host-only runtime observability, compiled with the `observability` feature.
+#[cfg(feature = "observability")]
+pub mod observability {
+    pub use crate::instrument::InstrumentMode;
+    pub use crate::observability::{
+        CodeSiteId, MetricRow, ObservabilitySnapshot, OperationId, OutcomeCode, Phase, SiteRecord,
+        TimingSample, LATENCY_BUCKETS_NS,
+    };
+}
+
 /// The diagnostics snapshot [`CtxHost::diagnostics`] returns.
 pub mod diagnostics {
     pub use crate::diagnostics::{
@@ -77,6 +87,45 @@ pub trait CtxHost: sealed::Sealed {
     fn root_with_sink(handle: Handle, sink: ErrorSink) -> Ctx
     where
         Self: Sized;
+
+    /// A root with an explicit immutable observability mode.
+    #[cfg(feature = "observability")]
+    fn root_with_instrument_mode(handle: Handle, mode: observability::InstrumentMode) -> Ctx
+    where
+        Self: Sized;
+
+    /// A root with a custom sink and an explicit immutable observability mode.
+    #[cfg(feature = "observability")]
+    fn root_with_sink_and_instrument_mode(
+        handle: Handle,
+        sink: ErrorSink,
+        mode: observability::InstrumentMode,
+    ) -> Ctx
+    where
+        Self: Sized;
+
+    /// The immutable observability mode this root was created with.
+    #[cfg(feature = "observability")]
+    fn instrument_mode(&self) -> observability::InstrumentMode;
+
+    /// A bounded, best-effort snapshot of this root's observability store.
+    /// Reading it does not call plugin code or change runtime state.
+    #[cfg(feature = "observability")]
+    fn observability_snapshot(&self) -> observability::ObservabilitySnapshot;
+
+    /// Enables source-file retention for this root tree. Without it, dynamic
+    /// listener sites stay opaque and no source path is stored. Call it before
+    /// registering listeners; earlier ones keep `unknown` sites. Call it only
+    /// in a controlled build or operations environment.
+    #[cfg(feature = "observability")]
+    fn enable_source_map(&self);
+
+    /// The source locations behind dynamic [`CodeSiteId`](observability::CodeSiteId)
+    /// values seen by this process. This is the source-map side of the
+    /// feature: keep it in a controlled build or operations environment and
+    /// never expose it to product users, plugin APIs, or wire messages.
+    #[cfg(feature = "observability")]
+    fn observability_sites(&self) -> Vec<observability::SiteRecord>;
 
     /// The root fiber's view, to dispose the whole tree or restart the root.
     /// `None` once final shutdown has finished and every `FiberView` is dropped.

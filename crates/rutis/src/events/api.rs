@@ -283,17 +283,20 @@ impl<'c, E: Event> Listen<'c, E> {
     }
 
     /// Register an async listener.
+    #[track_caller]
     pub fn on(self, listener: impl Listener<E>) -> Result<Disposer, Error> {
         let label = if self.prefix {
             "event pattern"
         } else {
             "event listener"
         };
+        let location = std::panic::Location::caller();
         let body = Body::Async(Arc::new(OwnedAsync(listener, PhantomData)));
-        self.register(body, label)
+        self.register(body, label, location)
     }
 
     /// Register a synchronous listener: every mode can call it.
+    #[track_caller]
     pub fn on_sync(
         self,
         listener: impl Fn(Arc<E>, SyncCall<'_, E>) -> Result<Option<E::Value>, Error>
@@ -306,22 +309,48 @@ impl<'c, E: Event> Listen<'c, E> {
         } else {
             "sync event listener"
         };
+        let location = std::panic::Location::caller();
         let body = Body::Sync(Arc::new(OwnedSync(listener, PhantomData)));
-        self.register(body, label)
+        self.register(body, label, location)
     }
 
-    fn register(self, body: Body, label: &str) -> Result<Disposer, Error> {
+    fn register(
+        self,
+        body: Body,
+        label: &str,
+        location: &'static std::panic::Location<'static>,
+    ) -> Result<Disposer, Error> {
         let name = match self.name {
             Some(name) => name,
             None => EventKey::<E>::of().checked_name()?,
         };
-        self.ctx
-            .events()
-            .register(self.ctx, name, self.prefix, body, self.opts, None, label)
+        self.ctx.events().register(
+            self.ctx,
+            name,
+            self.prefix,
+            body,
+            self.opts,
+            None,
+            label,
+            site_id(self.ctx, location),
+        )
     }
 }
 
 // ── dispatch ─────────────────────────────────────────────────────
+
+#[cfg(feature = "observability")]
+fn site_id(ctx: &Ctx, location: &'static std::panic::Location<'static>) -> u32 {
+    if !ctx.shared().source_map_enabled() || ctx.shared().metrics().is_none() {
+        return 0;
+    }
+    crate::observability::site_for(location).value()
+}
+
+#[cfg(not(feature = "observability"))]
+fn site_id(_: &Ctx, _: &'static std::panic::Location<'static>) -> u32 {
+    0
+}
 
 fn name_of<E: Event>(event: &E, named: Option<&Arc<str>>) -> Result<Arc<str>, Error> {
     if let Some(name) = named {
@@ -627,12 +656,14 @@ impl Ctx {
     /// Withdrawn when the plugin stops (or by the returned [`Disposer`]).
     /// An `async |event, call|` closure needs its argument types written
     /// ([`Listener`]).
+    #[track_caller]
     pub fn on<E: Event>(&self, listener: impl Listener<E>) -> Result<Disposer, Error> {
         self.listen::<E>().on(listener)
     }
 
     /// Listen to `E` with a synchronous closure, which every mode can call
     /// (`bail` needs one).
+    #[track_caller]
     pub fn on_sync<E: Event>(
         &self,
         listener: impl Fn(Arc<E>, SyncCall<'_, E>) -> Result<Option<E::Value>, Error>

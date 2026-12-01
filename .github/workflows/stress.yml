@@ -113,6 +113,17 @@ jobs:
             # No binaries would make every round pass without running anything.
             [ -s "$RUNNER_TEMP/tests-$profile.txt" ] || { echo "::error::no $profile test binaries"; exit 1; }
           done
+      # Reference numbers for the nightly log, not a cross-machine gate.
+      - name: Event dispatch benchmark (observability modes)
+        run: cargo bench -p rutis --features observability --bench observability
+
+      # The per-instance resource baseline with the feature compiled in,
+      # even when every root uses mode=off.
+      - name: Per-instance resources with observability
+        run: |
+          cargo test -p rutis-loader --release --features rutis/observability --test close_memory -- --nocapture
+          cargo test -p rutis-loader --release --features rutis/observability --test close_cpu -- --nocapture
+
       - name: Repeat the rutis tests
         # The test binaries run from the package directory, as under
         # `cargo test`. Shuffling is an unstable libtest option; the

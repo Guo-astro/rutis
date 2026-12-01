@@ -26,6 +26,8 @@ kotlin = []
 # Tests only: kotlin/rutis/android-sample on an Android device or emulator
 # (`adb`), dialing in to the host (tests/android.rs).
 android = []
+# Host-only runtime observability; forwards to the kernel's optional feature.
+observability = ["rutis/observability"]
 
 [dependencies]
 rutis = { path = "../rutis", version = "0.25.2" }
