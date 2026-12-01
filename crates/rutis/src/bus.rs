@@ -831,18 +831,14 @@ impl EventBus {
         opts: Opts,
     ) -> Result<tokio::sync::oneshot::Receiver<()>, Error> {
         #[cfg(feature = "observability")]
-        if ctx.shared().metrics().is_some() {
-            let sample = ctx.shared().metrics().map(|metrics| {
-                metrics.start(
-                    OperationId::EventDispatch,
-                    Phase::Admission,
-                    SITE_EVENT_ADMISSION,
-                )
-            });
+        if let Some(metrics) = ctx.shared().metrics() {
+            let sample = metrics.start(
+                OperationId::EventDispatch,
+                Phase::Admission,
+                SITE_EVENT_ADMISSION,
+            );
             let result = self.emit_erased_inner(ctx, name, payload, opts);
-            if let Some(sample) = sample {
-                sample.finish(outcome_of(result.is_ok()));
-            }
+            sample.finish(outcome_of(result.is_ok()));
             return result;
         }
         self.emit_erased_inner(ctx, name, payload, opts)
