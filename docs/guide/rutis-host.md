@@ -473,6 +473,19 @@ rutis-host: error: rows one, two all provide llm: only the first to start provid
 
 行用到的语言在 `runtimes` 里没有声明时，按默认设置启用它的运行时，并写一条告警（见 [runtimes](#runtimes)）。
 
+### observability
+
+可省略。默认关闭。
+
+```json
+"observability": { "mode": "off", "source_map": false }
+```
+
+- `mode`：`off`、`metrics`、`sampled`。`metrics` 记固定计数、活跃 listener 数和固定桶时延；`sampled` 再保留最多 64 条内部时延样本。
+- `source_map`：只在受控环境打开。打开后才保留 listener 的源文件、行、列；不打开时动态 site 是 `unknown`。
+
+改 `mode` 需要重启 `rutis-host`。打开后 `rutis-host status` 多出 `observability:` 段；字段和读法见[观测](observability.md)。
+
 ### 每一行的配置
 
 0.18 起 `check` 给每一行的配置补上插件 Schema 里的默认值，再按插件的 JSON Schema 校验，规则和各语言 SDK 加载这一行时用的一样（检查哪些关键字见[插件 API](plugin-api.md#配置)）。不合格的配置不能运行：每个问题一行，按路径排序，退出码 1：
@@ -693,6 +706,16 @@ rutis-host: no rutis-host answers for /srv/app/rutis.json at /run/user/1000/ruti
 
 停止没有在截止时间内完成时（见 [停止与退出码](#停止与退出码)），除了还在停止的插件，还列出还没返回的调用：`call not returned: caller → slow.wait  12s`。
 
+### 观测
+
+在 `rutis.json` 里打开：
+
+```json
+"observability": { "mode": "metrics", "source_map": false }
+```
+
+默认 `off`。打开后 `rutis-host status` 多出 `observability:` 段，列出活跃 listener 数、各边界的成功/失败计数和 100ms 以上的慢调用数。字段、错误率和时延的读法见[观测](observability.md)。
+
 ## 调用一个服务
 
 `run` 或 `dev` 运行时，另开一个终端，用 `rutis-host call` 调一个服务的方法，看它返回什么、出错时报什么，不用另写一个调用它的插件：
@@ -809,6 +832,7 @@ Node、Bun、Python 运行时里，一个服务方法一口气占住运行时 5 
     "go": { "dir": "plugins/go" },
     "swift": { "dir": "plugins/swift", "restart": "on-failure" }
   },
+  "observability": { "mode": "off", "source_map": false },
   "listen": [
     { "name": "public", "address": "0.0.0.0:7443", "cert": "tls/server.pem", "key": "tls/server.key" }
   ],

@@ -473,6 +473,19 @@ rutis-host: error: rows one, two all provide llm: only the first to start provid
 
 Rows using a language whose runtime `runtimes` does not declare enable that runtime with its defaults, with a warning (see [`runtimes`](#runtimes)).
 
+### observability
+
+Optional; off by default.
+
+```json
+"observability": { "mode": "off", "source_map": false }
+```
+
+- `mode`: `off`, `metrics`, or `sampled`. `metrics` records fixed counters, active listeners, and fixed-bucket latency; `sampled` adds at most 64 internal timing samples.
+- `source_map`: only in a controlled environment. When on, listener source file, line, and column are kept; otherwise a dynamic site is `unknown`.
+
+Changing `mode` needs a `rutis-host` restart. When on, `rutis-host status` adds an `observability:` section; fields and how to read them are in [Observability](observability.en.md).
+
 ### The config of each row
 
 From 0.18 `check` fills each row's config with its plugin's defaults and validates it against the plugin's JSON Schema, by the rules every language's SDK applies when it loads the row (the keywords checked are in the [plugin API](plugin-api.en.md#configuration)). A config that does not match cannot run: one line per problem, sorted by path, exit status 1:
@@ -694,6 +707,16 @@ Without the variable, the parenthesis says `XDG_RUNTIME_DIR is not set` (one tha
 
 When stopping does not finish by the deadline (see [Stopping and exit status](#stopping-and-exit-status)), the calls not returned are listed too, after the plugins still stopping: `call not returned: caller → slow.wait  12s`.
 
+### Observability
+
+Turn it on in `rutis.json`:
+
+```json
+"observability": { "mode": "metrics", "source_map": false }
+```
+
+`off` is the default. With it on, `rutis-host status` adds an `observability:` section with active listeners, per-boundary success/failure counts, and calls slower than 100ms. Fields and how to read error rates and latency: [Observability](observability.en.md).
+
 ## Calling a service
 
 While `run` or `dev` runs, in another terminal, `rutis-host call` calls a method of a service, to see what it returns and what it says when it fails, without writing a plugin to call it:
@@ -810,6 +833,7 @@ In the Node, Bun and Python runtimes, when a service method holds the runtime fo
     "go": { "dir": "plugins/go" },
     "swift": { "dir": "plugins/swift", "restart": "on-failure" }
   },
+  "observability": { "mode": "off", "source_map": false },
   "listen": [
     { "name": "public", "address": "0.0.0.0:7443", "cert": "tls/server.pem", "key": "tls/server.key" }
   ],

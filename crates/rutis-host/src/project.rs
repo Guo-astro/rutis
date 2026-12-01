@@ -71,6 +71,7 @@ fn dev_config_with(
         installed: Default::default(),
         rows,
         events: Default::default(),
+        observability: Default::default(),
         warnings: Vec::new(),
         unknown_row_fields: Vec::new(),
     };

@@ -34,6 +34,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use rutis::events::Mode;
+use rutis::host::observability::InstrumentMode;
 use rutis::host::{EventModeCatalog, EventModePolicy};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -66,6 +67,9 @@ pub struct HostConfig {
     /// ([`EventModeCatalog`]); unlisted events are unchecked.
     #[serde(default)]
     pub events: BTreeMap<String, Value>,
+    /// Host-only runtime observability (`off` when absent).
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
     /// What reading the file found wrong but went on without: the host
     /// shows these before it starts.
     #[serde(skip)]
@@ -75,6 +79,43 @@ pub struct HostConfig {
     /// --strict` fails on them (#935).
     #[serde(skip)]
     pub unknown_row_fields: Vec<(String, String)>,
+}
+
+/// The `observability` object in `rutis.json`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservabilityConfig {
+    /// `off`, `metrics`, or `sampled`; `off` when absent.
+    #[serde(default, deserialize_with = "observability_mode")]
+    pub mode: InstrumentMode,
+    /// Keep listener source files so `observability_sites` can resolve
+    /// dynamic site ids. Off when absent.
+    #[serde(default)]
+    pub source_map: bool,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            mode: InstrumentMode::Off,
+            source_map: false,
+        }
+    }
+}
+
+fn observability_mode<'de, D>(deserializer: D) -> Result<InstrumentMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let text = String::deserialize(deserializer)?;
+    match text.as_str() {
+        "off" => Ok(InstrumentMode::Off),
+        "metrics" => Ok(InstrumentMode::Metrics),
+        "sampled" => Ok(InstrumentMode::Sampled),
+        other => Err(serde::de::Error::custom(format!(
+            "observability.mode: expected \"off\", \"metrics\" or \"sampled\", got \"{other}\""
+        ))),
+    }
 }
 
 /// One `events.<name>` entry in `rutis.json`.
@@ -875,6 +916,28 @@ mod tests {
                 .find(|(variable, _)| variable == name)
                 .map(|(_, value)| value.clone())
         }
+    }
+
+    /// `observability` is off by default, parses the three modes, and
+    /// refuses an unknown one by name.
+    #[test]
+    fn observability_defaults_off_and_parses_modes() {
+        let path = Path::new("rutis.json");
+        let config = HostConfig::parse("{}", path).unwrap();
+        assert_eq!(config.observability.mode, InstrumentMode::Off);
+        assert!(!config.observability.source_map);
+
+        let config = HostConfig::parse(
+            r#"{"observability":{"mode":"sampled","source_map":true}}"#,
+            path,
+        )
+        .unwrap();
+        assert_eq!(config.observability.mode, InstrumentMode::Sampled);
+        assert!(config.observability.source_map);
+
+        let error = HostConfig::parse(r#"{"observability":{"mode":"loud"}}"#, path).unwrap_err();
+        assert!(error.contains("observability.mode"), "{error}");
+        assert!(error.contains("loud"), "{error}");
     }
 
     /// guarantee: host/credentials-from-env

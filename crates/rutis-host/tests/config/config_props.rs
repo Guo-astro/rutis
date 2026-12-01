@@ -449,7 +449,7 @@ proptest! {
         prop_assert_eq!(
             parse(&text).unwrap_err(),
             format!(
-                "{}: unknown field `{unknown}`, expected one of `format`, `id`, `runtimes`, `listen`, `installed`, `rows`, `events` at line {line} column {column}",
+                "{}: unknown field `{unknown}`, expected one of `format`, `id`, `runtimes`, `listen`, `installed`, `rows`, `events`, `observability` at line {line} column {column}",
                 file().display()
             )
         );
