@@ -130,6 +130,14 @@ async fn metrics_records_events_services_and_apply() {
 
     assert_eq!(snapshot.active_listeners, 0);
     assert!(snapshot.samples.is_empty());
+
+    let sites = root.observability_sites();
+    for row in &snapshot.rows {
+        assert!(
+            sites.iter().any(|site| site.code_site == row.code_site),
+            "unresolved row: {row:?}"
+        );
+    }
 }
 
 #[tokio::test]
