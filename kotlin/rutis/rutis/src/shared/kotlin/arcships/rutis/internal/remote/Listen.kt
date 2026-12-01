@@ -298,7 +298,8 @@ class Listening internal constructor(
     private var done = false
 
     fun stop() {
-        events.put(Event.Stop)
+        // This queue is unbounded. Even an interrupted caller must deliver the stop.
+        events.add(Event.Stop)
     }
 
     /** Closes the connections accepted and not served: it is done. */

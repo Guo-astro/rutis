@@ -407,6 +407,20 @@ class ConnectionTest {
     }
 
     @Test
+    fun anInterruptedCallerCanStillSignalTheListenerToStop() {
+        val listening = Listening(server(), Endpoint("app", null, listOf("runtime")), emptyList())
+        Thread.currentThread().interrupt()
+        try {
+            listening.stop()
+            assertTrue(Thread.currentThread().isInterrupted, "stop consumed the caller's interrupt")
+        } finally {
+            Thread.interrupted()
+        }
+        val ended = CompletableFuture.supplyAsync { listening.run() }
+        assertTrue(ended.get(5, TimeUnit.SECONDS) is Ended.Stopped)
+    }
+
+    @Test
     fun aStoppedListeningLeavesNoThreadBehind() {
         fun forwarding() = Thread.getAllStackTraces().keys.count { it.name == "rutis-accepted" && it.isAlive }
         val before = forwarding()

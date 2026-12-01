@@ -1,12 +1,15 @@
 package arcships.rutis
 
 import arcships.rutis.advanced.RemoteFunction
+import arcships.rutis.internal.AppLink
+import arcships.rutis.internal.AppLinks
 import arcships.rutis.internal.Report
 import arcships.rutis.internal.peer.ENDPOINT_PROTOCOL
 import arcships.rutis.internal.peer.Exported
 import arcships.rutis.internal.peer.Endpoint
 import arcships.rutis.internal.peer.Options
 import arcships.rutis.internal.peer.Peer
+import arcships.rutis.internal.remote.Ended
 import arcships.rutis.internal.remote.Heartbeat
 import arcships.rutis.internal.remote.ListenAddress
 import arcships.rutis.internal.remote.WebSocketServer
@@ -17,12 +20,17 @@ import kotlinx.serialization.json.JsonPrimitive
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 @RutisService
 class AppGreeting(private val word: String) {
@@ -64,6 +72,77 @@ class AppTest {
     @AfterTest
     fun closeAll() {
         closing.forEach { runCatching { it.close() } }
+    }
+
+    @Test
+    fun aStoppedAppReleasesItsRunAfterEachRestart() {
+        val listening = Semaphore(0)
+        val app = RutisApp(
+            plugins = listOf(Rutis.define<Rutis.NoConfig>(name = "probe") { _, _ -> }),
+            listen = "ws://127.0.0.1:0/rutis", id = "pad", token = "secret",
+            log = { if (it.startsWith("listening on ")) listening.release() },
+        )
+        closing.add(AutoCloseable { app.stop() })
+        repeat(32) { cycle ->
+            app.start()
+            assertTrue(listening.tryAcquire(10, TimeUnit.SECONDS), "listener did not bind on cycle $cycle")
+            val worker = assertNotNull(app.runThread)
+            app.stop()
+            worker.join(10_000)
+            assertTrue(!worker.isAlive, "worker did not stop on cycle $cycle")
+            assertEquals(RutisState.Stopped(), app.state.value)
+            assertNull(app.runThread, "app still owns the completed run on cycle $cycle")
+        }
+    }
+
+    @Test
+    fun overlappingStopsTakeTheConnectionCallbackOnce() {
+        val running = CountDownLatch(1)
+        val stopping = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val stops = AtomicInteger()
+        val app = RutisApp(
+            plugins = listOf(Rutis.define<Rutis.NoConfig>(name = "probe") { _, _ -> }),
+            configs = emptyMap(), connect = "ws://127.0.0.1:1/rutis", listen = null,
+            id = "pad", token = "secret", peer = null, trust = null, certificate = null,
+            shutdownTimeout = 10.seconds, log = {}, links = AppLinks { _, _ ->
+                object : AppLink {
+                    override val bound: String? = null
+                    override fun run(): Ended {
+                        running.countDown()
+                        finish.await()
+                        return Ended.Stopped(true)
+                    }
+
+                    override fun stop() {
+                        if (stops.incrementAndGet() == 1) {
+                            stopping.countDown()
+                            finish.await()
+                        }
+                    }
+                }
+            },
+        )
+        app.start()
+        val worker = assertNotNull(app.runThread)
+        val first = Thread(app::stop)
+        val second = Thread(app::stop)
+        try {
+            assertTrue(running.await(10, TimeUnit.SECONDS))
+            first.start()
+            assertTrue(stopping.await(10, TimeUnit.SECONDS))
+            second.start()
+            second.join(10_000)
+            assertEquals(1, stops.get(), "both stops invoked the same callback")
+            assertTrue(!second.isAlive, "the second stop waited for the first callback")
+        } finally {
+            finish.countDown()
+            first.join(10_000)
+            second.join(10_000)
+            worker.join(10_000)
+        }
+        app.stop()
+        assertEquals(1, stops.get(), "a stop after completion invoked the callback again")
     }
 
     /** A field of a frame as text (data arrives as JSON). */
