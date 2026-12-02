@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use rutis::host::observability::{InstrumentMode, ObservabilitySnapshot};
 use rutis::host::{ErrorKind, FiberState};
 
 use crate::errln;
@@ -30,6 +31,41 @@ pub fn missing_npm_hint(name: &str) -> Option<&'static str> {
         None => bare(name),
     };
     package.then_some("for an npm package, declare runtimes.node (\"runtimes\": { \"node\": {} }) and install it in the Node project")
+}
+
+/// The `status` section when `observability.mode` is not `off`.
+pub fn observability(snapshot: &ObservabilitySnapshot) -> String {
+    let mode = match snapshot.mode {
+        InstrumentMode::Off => "off",
+        InstrumentMode::Metrics => "metrics",
+        InstrumentMode::Sampled => "sampled",
+        _ => "unknown",
+    };
+    let mut out = format!(
+        "observability:\n  mode: {mode}\n  active listeners: {}\n",
+        snapshot.active_listeners
+    );
+    const MAX_ROWS: usize = 20;
+    const SLOW_BUCKET: usize = 6; // 100 ms, LATENCY_BUCKETS_NS
+    for row in snapshot.rows.iter().take(MAX_ROWS) {
+        let slow: u64 = row.buckets.iter().skip(SLOW_BUCKET).sum();
+        out.push_str(&format!(
+            "  {:?}/{:?} site={:#x} ok={} error={} cancelled={} timeout={} unknown={} slow>=100ms={}\n",
+            row.operation,
+            row.phase,
+            row.code_site.value(),
+            row.ok,
+            row.error,
+            row.cancelled,
+            row.timeout,
+            row.unknown,
+            slow
+        ));
+    }
+    if snapshot.rows.len() > MAX_ROWS {
+        out.push_str(&format!("  ... {} more\n", snapshot.rows.len() - MAX_ROWS));
+    }
+    out
 }
 
 /// One line for a row's state.

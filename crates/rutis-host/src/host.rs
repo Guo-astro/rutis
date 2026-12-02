@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rutis::host::observability::InstrumentMode;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberView, TypeKey};
 use rutis::{Ctx, Error as RutisError};
 use rutis_bridge::runtime::{RuntimeHandle, RuntimeState};
@@ -178,10 +179,14 @@ impl Host {
                 None => fallback(error),
             }
         });
-        let root = Ctx::root_with_sink(
+        let root = Ctx::root_with_sink_and_instrument_mode(
             tokio::runtime::Handle::try_current().map_err(|error| error.to_string())?,
             sink,
+            config.observability.mode,
         );
+        if config.observability.source_map {
+            root.enable_source_map();
+        }
         root.set_event_mode_catalog(config.event_catalog()?)
             .map_err(|error| error.to_string())?;
         // Each row's line says what it waits for (`status`): the kernel's
@@ -712,6 +717,17 @@ impl Host {
         &self.config
     }
 
+    /// This host's observability snapshot.
+    pub fn observability_snapshot(&self) -> rutis::host::observability::ObservabilitySnapshot {
+        self.root.observability_snapshot()
+    }
+
+    /// The core site names and, when `source_map` is on, the dynamic
+    /// listener sites this process has seen.
+    pub fn observability_sites(&self) -> Vec<rutis::host::observability::SiteRecord> {
+        self.root.observability_sites()
+    }
+
     /// Check `rows` without running them ([`rutis_loader::Loader::check`]).
     pub async fn check(
         &self,
@@ -905,13 +921,19 @@ impl Host {
         adjust: impl Fn(&mut rutis_loader::status::Status) + Send + Sync + 'static,
     ) -> crate::control::Report {
         let (loader, connections) = (self.loader.clone(), self.connections.clone());
+        let root = self.root.clone();
         Arc::new(move || {
             let mut status = loader.status();
             adjust(&mut status);
-            format!(
+            let mut text = format!(
                 "{status}{}",
                 crate::status::connections(&connections.rows())
-            )
+            );
+            let snapshot = root.observability_snapshot();
+            if snapshot.mode != InstrumentMode::Off {
+                text.push_str(&crate::status::observability(&snapshot));
+            }
+            text
         })
     }
 
@@ -1300,6 +1322,31 @@ mod tests {
 
     /// A runtime a reload removes is waited for: its own processes, not
     /// whichever process ends first (#57f536a0).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn status_shows_observability_when_enabled() {
+        let config = HostConfig {
+            format: crate::config::FORMAT,
+            id: "test".into(),
+            runtimes: Runtimes::default(),
+            listen: Vec::new(),
+            installed: Default::default(),
+            events: Default::default(),
+            observability: crate::config::ObservabilityConfig {
+                mode: InstrumentMode::Metrics,
+                source_map: false,
+            },
+            rows: Vec::new(),
+            warnings: Vec::new(),
+            unknown_row_fields: Vec::new(),
+        };
+        let host = Host::start(&config).await.unwrap();
+        let text = (host.status_report())();
+        assert!(
+            text.contains("observability:\n  mode: metrics\n  active listeners: 0\n"),
+            "{text}"
+        );
+    }
+
     /// guarantee: host/reload-config c
     #[tokio::test(flavor = "multi_thread")]
     async fn a_removed_runtime_waits_for_its_own_process() {
@@ -1324,6 +1371,7 @@ mod tests {
             listen: Vec::new(),
             installed: Default::default(),
             events: Default::default(),
+            observability: Default::default(),
             rows: Vec::new(),
             warnings: Vec::new(),
             unknown_row_fields: Vec::new(),
@@ -1393,6 +1441,7 @@ mod tests {
             listen: Vec::new(),
             installed: Default::default(),
             events: Default::default(),
+            observability: Default::default(),
             rows: vec![json!({ "id": "greeter", "name": crate::config::file_url(&entry) })],
             warnings: Vec::new(),
             unknown_row_fields: Vec::new(),
@@ -1435,6 +1484,7 @@ mod tests {
             listen: Vec::new(),
             installed: Default::default(),
             events: Default::default(),
+            observability: Default::default(),
             rows: vec![json!({ "id": "greeter", "name": "py:greeter" })],
             warnings: Vec::new(),
             unknown_row_fields: Vec::new(),
@@ -1477,6 +1527,7 @@ mod tests {
             listen: Vec::new(),
             installed: Default::default(),
             events: Default::default(),
+            observability: Default::default(),
             rows: vec![json!({ "id": "plain", "name": "py:plain" })],
             warnings: Vec::new(),
             unknown_row_fields: Vec::new(),
@@ -1706,6 +1757,7 @@ mod tests {
             listen: Vec::new(),
             installed: Default::default(),
             events: Default::default(),
+            observability: Default::default(),
             rows: vec![json!({ "id": "greeter", "name": "bun:./greeter.ts" })],
             warnings: Vec::new(),
             unknown_row_fields: Vec::new(),

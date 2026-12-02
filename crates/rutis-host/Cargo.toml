@@ -19,6 +19,7 @@ name = "rutis-host"
 path = "src/main.rs"
 
 [features]
+default = ["observability"]
 # Tests only: Kotlin runtimes and applications connecting to the host's
 # dial and listen rows (the jvm target of kotlin/rutis, its conformance
 # jar; `RUTIS_KOTLIN_JAR` names one built beforehand).
