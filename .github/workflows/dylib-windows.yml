@@ -174,7 +174,7 @@ jobs:
           # before it started. The cleanup is best effort.
           { find /tmp/ -maxdepth 1 -name 'rutis-*' -mmin +720 -print 2>/dev/null || true; } |
             while IFS= read -r old; do rm -rf "$old" || true; done
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # Self-hosted runners keep their target directory instead.
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'

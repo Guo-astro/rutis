@@ -884,6 +884,78 @@ fn command_output(command: &mut Command) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|e| e.to_string())
 }
 
+/// Where a build wrote the per-crate artifacts the sdk-bundle collects.
+enum ArtifactLayout {
+    /// `<profile>/deps`: every artifact of every crate in one directory, as
+    /// Cargo wrote them before 1.100.
+    Deps(PathBuf),
+    /// `<profile>/build/<package>/<hash>/out`: one directory per unit, as
+    /// Cargo writes them from 1.100, which no longer creates `deps`.
+    Units(PathBuf),
+    /// Both at once: a build that left some artifacts in `deps` and others in
+    /// per-unit directories.
+    Both { deps: PathBuf, units: PathBuf },
+}
+
+impl ArtifactLayout {
+    /// The files this layout offers for `package`: everything in a `deps`
+    /// directory, which holds every crate's artifacts, and only `package`'s own
+    /// units in a `build` directory. The caller picks by name.
+    fn of(&self, package: &str) -> Result<Vec<PathBuf>, String> {
+        let mut files = Vec::new();
+        match self {
+            Self::Deps(dir) => collect_files(dir, &mut files)?,
+            Self::Units(build) => collect_units(build, package, &mut files)?,
+            Self::Both { deps, units } => {
+                collect_files(deps, &mut files)?;
+                collect_units(units, package, &mut files)?;
+            }
+        }
+        Ok(files)
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Deps(dir) | Self::Units(dir) => dir.display().to_string(),
+            Self::Both { deps, units } => format!("{} and {}", deps.display(), units.display()),
+        }
+    }
+}
+
+/// The artifacts `package` built under `<profile>/build`, whose
+/// `<package>/<hash>/out` directories hold one unit's artifacts each.
+fn collect_units(build: &Path, package: &str, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    // Cargo names a unit's directory after the package, hyphens intact
+    // ("allocator-api2"), while the artifacts inside are named after the crate
+    // ("liballocator_api2-<hash>.rlib").
+    let directory = [build.join(package), build.join(package.replace('_', "-"))]
+        .into_iter()
+        .find(|directory| directory.is_dir());
+    let Some(directory) = directory else {
+        return Ok(());
+    };
+    let units = fs::read_dir(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+    for unit in units {
+        let unit = unit.map_err(|e| e.to_string())?;
+        let out = unit.path().join("out");
+        if out.is_dir() {
+            collect_files(&out, files)?;
+        }
+    }
+    Ok(())
+}
+
+/// The files directly inside `dir`.
+fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.path().is_file() {
+            files.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
 /// `cargo xtask pack-sdk-bundle --bundle-dir <runtime bundle> --output <dir>
 /// [--deps-dir <dir>]`: produce an sdk-bundle from a built runtime bundle
 /// (design-sdk-build-package §三). The closure is collected by crate name
@@ -929,9 +1001,30 @@ fn pack_sdk_bundle(args: &[String]) -> Result<(), String> {
         Some(dir) => PathBuf::from(dir),
         None => repo.join("target"),
     };
-    let deps_dir = match deps_dir {
-        Some(dir) => canonical(&dir)?,
-        None => canonical(&target_dir.join("release/deps"))?,
+    let artifacts = match deps_dir {
+        Some(dir) => ArtifactLayout::Deps(canonical(&dir)?),
+        None => {
+            // Cargo 1.100 and later keep each unit's artifacts under
+            // `release/build` and no longer create `release/deps`; a build that
+            // left some of each is read from both.
+            let deps = target_dir.join("release/deps");
+            let build = target_dir.join("release/build");
+            match (deps.is_dir(), build.is_dir()) {
+                (true, true) => ArtifactLayout::Both {
+                    deps: canonical(&deps)?,
+                    units: canonical(&build)?,
+                },
+                (true, false) => ArtifactLayout::Deps(canonical(&deps)?),
+                (false, true) => ArtifactLayout::Units(canonical(&build)?),
+                (false, false) => {
+                    return Err(format!(
+                        "neither {} nor {} exists; build the runtime bundle first",
+                        deps.display(),
+                        build.display()
+                    ));
+                }
+            }
+        }
     };
     let release = read_toml(&bundle_dir.join("sdk.toml"))?;
     let sdk = table(&release, "sdk")?;
@@ -979,10 +1072,11 @@ fn pack_sdk_bundle(args: &[String]) -> Result<(), String> {
     let mut variants: Vec<String> = Vec::new();
     for name in &packages {
         let mut found = 0;
-        for entry in fs::read_dir(&deps_dir).map_err(|e| format!("{}: {e}", deps_dir.display()))? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let file = entry.file_name();
-            let file = file.to_string_lossy();
+        for path in artifacts.of(name)? {
+            let file = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
             // rlib artifacts are lib<crate>-<hash>.rlib everywhere. A
             // proc-macro artifact is lib<crate>-<hash>.so on Linux and
             // .dylib on macOS, but <crate>-<hash>.dll on Windows, where DLL
@@ -1013,15 +1107,15 @@ fn pack_sdk_bundle(args: &[String]) -> Result<(), String> {
                 // file already there (an output directory packed into
                 // before) is replaced: `fs::copy` keeps the source's mode,
                 // and a read-only artifact cannot be written over.
-                let to = output.join("deps").join(entry.file_name());
-                replace_with_copy(entry.path(), &to)
+                let to = output.join("deps").join(&file);
+                replace_with_copy(&path, &to)
                     .map_err(|e| format!("copy closure: {}: {e}", to.display()))?;
-                variants.push(file.into_owned());
+                variants.push(file);
                 found += 1;
             }
         }
         if found == 0 {
-            eprintln!("note: no artifacts for {name} in {}", deps_dir.display());
+            eprintln!("note: no artifacts for {name} in {}", artifacts.describe());
         }
     }
     variants.sort();
@@ -1344,4 +1438,71 @@ fn write_guide(bundle: &Path, sdk_name: &str) -> Result<(), String> {
          with the identity recorded in `sdk.toml`.\n"
     );
     fs::write(bundle.join("GUIDE.md"), content).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory of the test's own, removed when the test ends.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("rutis-xtask-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("scratch directory");
+            Self(dir)
+        }
+
+        fn file(&self, path: &str) {
+            let file = self.0.join(path);
+            fs::create_dir_all(file.parent().expect("parent")).expect("parent directory");
+            fs::write(&file, b"").expect("artifact");
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Cargo 1.100 names a unit's directory after the package, hyphens intact,
+    /// and the artifact inside after the crate, underscores and all.
+    #[test]
+    fn units_layout_reads_a_hyphenated_package() {
+        let scratch = Scratch::new("units");
+        scratch.file("allocator-api2/0123456789abcdef/out/liballocator_api2-0123456789abcdef.rlib");
+        let layout = ArtifactLayout::Units(scratch.0.clone());
+        let files = layout.of("allocator_api2").expect("artifacts");
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("liballocator_api2-0123456789abcdef.rlib"));
+    }
+
+    #[test]
+    fn deps_layout_reads_every_artifact_beside_it() {
+        let scratch = Scratch::new("deps");
+        scratch.file("libmemchr-0123456789abcdef.rlib");
+        let layout = ArtifactLayout::Deps(scratch.0.clone());
+        let files = layout.of("memchr").expect("artifacts");
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("libmemchr-0123456789abcdef.rlib"));
+    }
+
+    #[test]
+    fn both_layouts_are_read_together() {
+        let scratch = Scratch::new("both");
+        scratch.file("deps/libserde-0123456789abcdef.rlib");
+        scratch.file("units/serde-core/0123456789abcdef/out/libserde_core-0123456789abcdef.rlib");
+        let layout = ArtifactLayout::Both {
+            deps: scratch.0.join("deps"),
+            units: scratch.0.join("units"),
+        };
+        // `deps` holds every crate's artifacts and is offered whole; `units`
+        // holds one package's, so only the package's own name finds those.
+        assert_eq!(layout.of("serde").expect("artifacts").len(), 1);
+        assert_eq!(layout.of("serde_core").expect("artifacts").len(), 2);
+    }
 }

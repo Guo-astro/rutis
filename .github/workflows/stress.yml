@@ -96,7 +96,7 @@ jobs:
           RUTIS_CI_JOBS: ${{ vars.LINUX_CI_JOBS }}
           RUTIS_TEST_TIME_SCALE: ${{ vars.LINUX_TEST_TIME_SCALE || '3' }}
         run: bash tools/ci-self-hosted.sh start
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # Self-hosted runners keep their target directory instead.
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
@@ -203,7 +203,7 @@ jobs:
           RUTIS_CI_JOBS: ${{ vars.LINUX_CI_JOBS }}
           RUTIS_TEST_TIME_SCALE: ${{ vars.LINUX_TEST_TIME_SCALE || '3' }}
         run: bash tools/ci-self-hosted.sh start
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # Self-hosted runners keep their target directory instead.
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
@@ -378,7 +378,7 @@ jobs:
           RUTIS_CI_JOBS: ${{ vars.LINUX_CI_JOBS }}
           RUTIS_TEST_TIME_SCALE: ${{ vars.LINUX_TEST_TIME_SCALE || '3' }}
         run: bash tools/ci-self-hosted.sh start
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # Self-hosted runners keep their target directory instead.
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
@@ -461,7 +461,7 @@ jobs:
           RUTIS_CI_JOBS: ${{ vars.LINUX_CI_JOBS }}
           RUTIS_TEST_TIME_SCALE: ${{ vars.LINUX_TEST_TIME_SCALE || '3' }}
         run: bash tools/ci-self-hosted.sh start
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # Self-hosted runners keep their target directory instead.
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
@@ -502,7 +502,7 @@ jobs:
           RUTIS_CI_JOBS: ${{ vars.LINUX_CI_JOBS }}
           RUTIS_TEST_TIME_SCALE: ${{ vars.LINUX_TEST_TIME_SCALE || '3' }}
         run: bash tools/ci-self-hosted.sh start
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # Self-hosted runners keep their target directory instead.
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
@@ -541,7 +541,7 @@ jobs:
           RUTIS_CI_JOBS: ${{ vars.LINUX_CI_JOBS }}
           RUTIS_TEST_TIME_SCALE: ${{ vars.LINUX_TEST_TIME_SCALE || '3' }}
         run: bash tools/ci-self-hosted.sh start
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # Self-hosted runners keep their target directory instead.
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
@@ -642,7 +642,7 @@ jobs:
           else
             echo "RUTIS_E2E_DIR=/tmp/rutis-e2e" >> "$GITHUB_ENV"
           fi
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # Self-hosted runners keep their target directory instead.
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
@@ -775,7 +775,7 @@ jobs:
         env:
           RUTIS_CI_JOBS: ${{ runner.os == 'Linux' && vars.LINUX_CI_JOBS || vars.RUTIS_CI_JOBS }}
         run: bash tools/ci-self-hosted.sh start
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # Self-hosted runners keep their target directory instead.
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
