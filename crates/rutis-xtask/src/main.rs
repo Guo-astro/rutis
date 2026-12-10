@@ -884,6 +884,59 @@ fn command_output(command: &mut Command) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|e| e.to_string())
 }
 
+/// Where a build wrote the per-crate artifacts the sdk-bundle collects.
+enum ArtifactLayout {
+    /// `<profile>/deps`: every artifact of every crate in one directory, as
+    /// Cargo wrote them before 1.100.
+    Deps(PathBuf),
+    /// `<profile>/build/<package>/<hash>/out`: one directory per unit, as
+    /// Cargo writes them from 1.100, which no longer creates `deps`.
+    Units(PathBuf),
+}
+
+impl ArtifactLayout {
+    /// The artifact files of `package` in this build's layout.
+    fn of(&self, package: &str) -> Result<Vec<PathBuf>, String> {
+        let mut files = Vec::new();
+        match self {
+            Self::Deps(dir) => collect_files(dir, &mut files)?,
+            Self::Units(build) => {
+                let package = build.join(package);
+                if !package.is_dir() {
+                    return Ok(files);
+                }
+                let units =
+                    fs::read_dir(&package).map_err(|e| format!("{}: {e}", package.display()))?;
+                for unit in units {
+                    let unit = unit.map_err(|e| e.to_string())?;
+                    let out = unit.path().join("out");
+                    if out.is_dir() {
+                        collect_files(&out, &mut files)?;
+                    }
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Deps(dir) | Self::Units(dir) => dir.display().to_string(),
+        }
+    }
+}
+
+/// The files directly inside `dir`.
+fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.path().is_file() {
+            files.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
 /// `cargo xtask pack-sdk-bundle --bundle-dir <runtime bundle> --output <dir>
 /// [--deps-dir <dir>]`: produce an sdk-bundle from a built runtime bundle
 /// (design-sdk-build-package §三). The closure is collected by crate name
@@ -929,9 +982,25 @@ fn pack_sdk_bundle(args: &[String]) -> Result<(), String> {
         Some(dir) => PathBuf::from(dir),
         None => repo.join("target"),
     };
-    let deps_dir = match deps_dir {
-        Some(dir) => canonical(&dir)?,
-        None => canonical(&target_dir.join("release/deps"))?,
+    let artifacts = match deps_dir {
+        Some(dir) => ArtifactLayout::Deps(canonical(&dir)?),
+        None => {
+            let deps = target_dir.join("release/deps");
+            if deps.is_dir() {
+                ArtifactLayout::Deps(canonical(&deps)?)
+            } else {
+                // Cargo 1.100 and later keep each unit's artifacts under
+                // `release/build` and no longer create `release/deps`.
+                let build = target_dir.join("release/build");
+                ArtifactLayout::Units(canonical(&build).map_err(|_| {
+                    format!(
+                        "neither {} nor {} exists; build the runtime bundle first",
+                        deps.display(),
+                        build.display()
+                    )
+                })?)
+            }
+        }
     };
     let release = read_toml(&bundle_dir.join("sdk.toml"))?;
     let sdk = table(&release, "sdk")?;
@@ -979,10 +1048,11 @@ fn pack_sdk_bundle(args: &[String]) -> Result<(), String> {
     let mut variants: Vec<String> = Vec::new();
     for name in &packages {
         let mut found = 0;
-        for entry in fs::read_dir(&deps_dir).map_err(|e| format!("{}: {e}", deps_dir.display()))? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let file = entry.file_name();
-            let file = file.to_string_lossy();
+        for path in artifacts.of(name)? {
+            let file = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
             // rlib artifacts are lib<crate>-<hash>.rlib everywhere. A
             // proc-macro artifact is lib<crate>-<hash>.so on Linux and
             // .dylib on macOS, but <crate>-<hash>.dll on Windows, where DLL
@@ -1013,15 +1083,15 @@ fn pack_sdk_bundle(args: &[String]) -> Result<(), String> {
                 // file already there (an output directory packed into
                 // before) is replaced: `fs::copy` keeps the source's mode,
                 // and a read-only artifact cannot be written over.
-                let to = output.join("deps").join(entry.file_name());
-                replace_with_copy(entry.path(), &to)
+                let to = output.join("deps").join(&file);
+                replace_with_copy(&path, &to)
                     .map_err(|e| format!("copy closure: {}: {e}", to.display()))?;
-                variants.push(file.into_owned());
+                variants.push(file);
                 found += 1;
             }
         }
         if found == 0 {
-            eprintln!("note: no artifacts for {name} in {}", deps_dir.display());
+            eprintln!("note: no artifacts for {name} in {}", artifacts.describe());
         }
     }
     variants.sort();
