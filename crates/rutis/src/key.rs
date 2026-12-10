@@ -20,6 +20,9 @@ impl InstanceId {
     /// from [`InstanceId::allocate`] so a test can start a counter near the
     /// limit without touching the process-wide one.
     fn allocate_from(next: &AtomicU64) -> Self {
+        // `fetch_update` is deprecated as of Rust 1.100 in favour of
+        // `try_update`, which the declared MSRV (1.88) does not have yet.
+        #[allow(deprecated)]
         let value = next
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .expect("rutis InstanceId exhausted");
