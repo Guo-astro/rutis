@@ -14,3 +14,9 @@ export = []
 
 [dependencies]
 rutis-sdk = { path = "../../../crates/rutis-sdk" }
+
+# The crate is `#![cfg(feature = "export")]`, so `rutis-sdk` is unused in a build
+# that does not enable the feature; the dylib and SDK-bundle checks enable it.
+[lints.cargo]
+unused_dependencies = "allow"
+
