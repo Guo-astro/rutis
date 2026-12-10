@@ -1,6 +1,6 @@
 # Write a Rust Plugin
 
-From starting the project to testing it, running it in a host, and publishing it. Needs Rust 1.88 or later.
+From starting the project to testing it, running it in a host, and publishing it. Needs Rust 1.98 or later.
 
 Rust plugins follow the same rules as plugins in the other languages (see the [plugin API](plugin-api.en.md)); what differs: **a Rust plugin is compiled into a Rust host**, with no `rutis-host new` template and no `rutis-host dev`. The plugin is an ordinary library crate; a host adds it to its dependencies and mounts it in its own code ([embed rutis in a Rust application](rust-host.en.md)).
 
