@@ -148,7 +148,7 @@ jobs:
     environment: release
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # A release whose version does not allow its API changes (a breaking
       # change in a patch release) fails here, before publishing. Crates not
       # yet on crates.io have nothing to compare with, and rutis-host has no
