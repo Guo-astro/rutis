@@ -901,12 +901,17 @@ impl ArtifactLayout {
         match self {
             Self::Deps(dir) => collect_files(dir, &mut files)?,
             Self::Units(build) => {
-                let package = build.join(package);
-                if !package.is_dir() {
+                // Cargo names a unit's directory after the package, which keeps
+                // its hyphens ("allocator-api2"), while the artifacts inside are
+                // named after the crate ("liballocator_api2-<hash>.rlib").
+                let directory = [build.join(package), build.join(package.replace('_', "-"))]
+                    .into_iter()
+                    .find(|directory| directory.is_dir());
+                let Some(directory) = directory else {
                     return Ok(files);
-                }
-                let units =
-                    fs::read_dir(&package).map_err(|e| format!("{}: {e}", package.display()))?;
+                };
+                let units = fs::read_dir(&directory)
+                    .map_err(|e| format!("{}: {e}", directory.display()))?;
                 for unit in units {
                     let unit = unit.map_err(|e| e.to_string())?;
                     let out = unit.path().join("out");
