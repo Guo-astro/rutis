@@ -122,6 +122,7 @@ async fn admitted_call_pins_its_target_before_a_following_counted_release() {
                 args: WireValue::Data(json!([])),
                 sync: false,
                 awaited: true,
+                settled: false,
             },
         );
         send(
@@ -216,6 +217,7 @@ async fn an_old_release_does_not_remove_a_concurrent_new_grant() {
                 args: WireValue::Data(json!([])),
                 sync: false,
                 awaited: true,
+                settled: false,
             },
         );
         assert!(matches!(read(&mut reader), Frame::Return { id, .. } if id == "node:1"));
@@ -363,6 +365,7 @@ async fn a_cancel_for_an_unknown_call_is_ignored() {
                 args: data(json!("still here")),
                 sync: false,
                 awaited: true,
+                settled: false,
             },
         );
         (echoed, remote)
@@ -549,6 +552,7 @@ async fn a_queued_cancelled_call_is_dropped_and_acknowledged() {
             args: data(json!([])),
             sync: false,
             awaited: true,
+            settled: false,
         });
         has_started.recv_timeout(STEP).expect("rows.ended runs");
         remote.send(Frame::Invoke {
@@ -559,6 +563,7 @@ async fn a_queued_cancelled_call_is_dropped_and_acknowledged() {
             args: data(json!([{ "name": "t/e", "mode": "parallel", "args": [] }])),
             sync: false,
             awaited: true,
+            settled: false,
         });
         // Queued behind `rows.ended`, still in `calls.incoming`.
         remote.send(Frame::Cancel {
@@ -617,6 +622,7 @@ async fn a_running_cancelled_call_is_acknowledged_and_its_reply_dropped() {
             args: data(json!([])),
             sync: false,
             awaited: true,
+            settled: false,
         });
         has_started.recv_timeout(STEP).expect("the call runs");
         remote.send(Frame::Cancel {
@@ -686,6 +692,7 @@ async fn a_cancelled_emit_dispatch_stays_queued() {
         args: data(json!([])),
         sync: false,
         awaited: true,
+        settled: false,
     })
     .unwrap();
     has_started.recv().unwrap();
@@ -697,6 +704,7 @@ async fn a_cancelled_emit_dispatch_stays_queued() {
         args: data(json!([{ "name": "t/e", "mode": "emit", "args": [] }])),
         sync: false,
         awaited: true,
+        settled: false,
     })
     .unwrap();
     peer.receive(Frame::Cancel {
@@ -720,6 +728,7 @@ fn invoke(id: &str, method: &str, sync: bool) -> Frame {
         args: data(json!([])),
         sync,
         awaited: true,
+        settled: false,
     }
 }
 
@@ -990,6 +999,7 @@ async fn a_session_limit_the_host_turns_on_ends_a_far_end_that_never_reads() {
             args: WireValue::List(Vec::new()),
             sync: false,
             awaited: true,
+            settled: false,
         }
     }
     let size = serde_json::to_vec(&frame(1)).unwrap().len();
@@ -1066,6 +1076,7 @@ async fn a_limit_of_zero_still_takes_one_frame_at_a_time() {
             args: WireValue::List(Vec::new()),
             sync: false,
             awaited: true,
+            settled: false,
         }
     }
     let size = serde_json::to_vec(&frame(1)).unwrap().len();
@@ -1915,6 +1926,7 @@ async fn a_forwarded_call_carries_the_callers_awaited_signal() {
             args: data(json!([])),
             sync: false,
             awaited: false,
+            settled: false,
         });
         let first = far.read();
         assert!(
@@ -1942,6 +1954,7 @@ async fn a_forwarded_call_carries_the_callers_awaited_signal() {
             args: data(json!([])),
             sync: false,
             awaited: true,
+            settled: false,
         });
         assert!(matches!(far.read(), Frame::Return { id, .. } if id == "node:2"));
         match other.read() {
@@ -2105,6 +2118,7 @@ async fn references_forwarded_to_another_session_reach_their_owner() {
             args: data(json!([20])),
             sync: false,
             awaited: true,
+            settled: false,
         };
         assert_eq!(b.call(1, call), json!(40));
         let wait = Frame::Await {
@@ -2123,6 +2137,7 @@ async fn references_forwarded_to_another_session_reach_their_owner() {
             args: data(json!([])),
             sync: false,
             awaited: true,
+            settled: false,
         };
         assert_eq!(b.call(3, method), json!("greet"));
         let get = Frame::Get {
@@ -2143,6 +2158,7 @@ async fn references_forwarded_to_another_session_reach_their_owner() {
             args: data(json!([1])),
             sync: false,
             awaited: true,
+            settled: false,
         };
         assert_eq!(b.call(5, unrelated), json!(2));
         // A mismatched operation is refused without reaching the owner,
@@ -2242,6 +2258,7 @@ async fn a_reverse_call_through_a_relay_reaches_the_waiting_session() {
             args: data(json!([])),
             sync: false,
             awaited: true,
+            settled: false,
         });
         b_waiting.send(()).unwrap();
         let Frame::Invoke {
@@ -2267,6 +2284,7 @@ async fn a_reverse_call_through_a_relay_reaches_the_waiting_session() {
             args: data(json!([4])),
             sync: false,
             awaited: true,
+            settled: false,
         };
         let value = b.call(2, callback);
         b.ret(id, data(value));
@@ -2286,6 +2304,7 @@ async fn a_reverse_call_through_a_relay_reaches_the_waiting_session() {
             args: WireValue::List(vec![reference(1, Kind::Function, false)]),
             sync: false,
             awaited: true,
+            settled: false,
         });
         let frame = a.read();
         let Frame::Call {
@@ -2895,6 +2914,7 @@ async fn a_frame_too_deep_fails_its_call_and_the_session_goes_on() {
                     args: data(json!(["after"])),
                     sync: false,
                     awaited: true,
+                    settled: false,
                 },
             );
             assert_eq!(echoed, json!(["after"]));
@@ -3026,6 +3046,7 @@ async fn unknown_frame_fields_fail_only_their_call() {
                 args: data(json!(["after"])),
                 sync: false,
                 awaited: true,
+                settled: false,
             },
         );
         assert_eq!(echoed, json!(["after"]));
@@ -4044,6 +4065,12 @@ fn limited_pair(limit: usize) -> (Channel, Far) {
         fn max_message(&self) -> Option<usize> {
             Some(self.1)
         }
+        fn supports_binary_framing(&self) -> bool {
+            self.0.supports_binary_framing()
+        }
+        fn enable_binary_framing(&mut self) {
+            self.0.enable_binary_framing();
+        }
     }
     let (mut local, far) = far_pair();
     local.sender = Box::new(Limited(local.sender, limit));
@@ -4225,6 +4252,7 @@ fn echo_frame(id: &str, value: Json) -> Frame {
         args: WireValue::Data(value),
         sync: false,
         awaited: true,
+        settled: false,
     }
 }
 
@@ -4717,6 +4745,7 @@ fn a_session_that_ends_wakes_those_waiting_for_its_operations() {
         ])),
         sync: false,
         awaited: true,
+        settled: false,
     })
     .unwrap();
     assert!(

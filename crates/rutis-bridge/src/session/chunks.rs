@@ -171,44 +171,56 @@ impl Reassembly {
         if chunk.transfer.is_empty() {
             return Err(Error::Transport("chunk frame without a transfer id".into()));
         }
-        let limit = self.limit;
         let id = chunk.transfer;
+        let part = decode(&id, &chunk.data)?;
+        self.accept_raw(id, chunk.seq, chunk.last, part)
+    }
+
+    /// Buffer a raw (already decoded) chunk slice for binary-v1 or JSON chunking.
+    pub(crate) fn accept_raw(
+        &mut self,
+        id: String,
+        seq: u64,
+        last: bool,
+        part: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if id.is_empty() {
+            return Err(Error::Transport("chunk frame without a transfer id".into()));
+        }
+        let limit = self.limit;
         match &mut self.transfer {
             Some(current) if current.id != id => Err(Error::Transport(format!(
                 "chunked transfer {}: transfer {id} started before it ended",
                 current.id
             ))),
             Some(current) => {
-                if chunk.seq != current.next {
+                if seq != current.next {
                     return Err(Error::Transport(format!(
                         "chunked transfer {}: expected chunk {}, got {}",
-                        current.id, current.next, chunk.seq
+                        current.id, current.next, seq
                     )));
                 }
-                let part = decode(&id, &chunk.data)?;
-                current.bytes.extend_from_slice(&part);
-                if current.bytes.len() > limit {
+                if current.bytes.len().saturating_add(part.len()) > limit {
                     return Err(Error::Transport(format!(
                         "chunked transfer {}: {}",
                         current.id,
                         over_limit(limit)
                     )));
                 }
+                current.bytes.extend_from_slice(&part);
                 current.next += 1;
-                if !chunk.last {
+                if !last {
                     return Ok(None);
                 }
                 let done = self.transfer.take().expect("a transfer in progress").bytes;
                 Ok(Some(done))
             }
             None => {
-                if chunk.seq != 0 {
+                if seq != 0 {
                     return Err(Error::Transport(format!(
-                        "chunked transfer {id}: expected chunk 0, got {}",
-                        chunk.seq
+                        "chunked transfer {id}: expected chunk 0, got {seq}"
                     )));
                 }
-                let part = decode(&id, &chunk.data)?;
                 if part.len() > limit {
                     return Err(Error::Transport(format!(
                         "chunked transfer {id}: {}",
@@ -220,7 +232,7 @@ impl Reassembly {
                     next: 1,
                     bytes: part,
                 });
-                if !chunk.last {
+                if !last {
                     return Ok(None);
                 }
                 let done = self.transfer.take().expect("a transfer in progress").bytes;

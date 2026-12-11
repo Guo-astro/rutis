@@ -123,6 +123,7 @@ async fn gone(name: &str, how: Option<&str>, reason: &str, said: &str) {
             args: data(json!([])),
             sync: false,
             awaited: true,
+            settled: false,
         });
         let thrown = loop {
             match far_b.read_json() {
@@ -215,6 +216,7 @@ async fn a_synchronous_cycle_through_objects_is_refused() {
             args: data(json!([])),
             sync: true,
             awaited: true,
+            settled: false,
         });
         let forwarded = loop {
             let frame = far_b.read_json();
@@ -234,6 +236,7 @@ async fn a_synchronous_cycle_through_objects_is_refused() {
             args: data(json!([])),
             sync: true,
             awaited: true,
+            settled: false,
         });
         let refused = loop {
             match far_b.read_json() {
@@ -319,6 +322,7 @@ async fn undefined_is_null_inside_values() {
             ]),
             sync: false,
             awaited: true,
+            settled: false,
         });
         match far.read() {
             Frame::Return { id, value } if id == "node:1" => value,
@@ -437,6 +441,7 @@ async fn a_missing_method_is_answered_by_the_owner() {
             args: data(json!([])),
             sync: false,
             awaited: true,
+            settled: false,
         });
         let Frame::Call { id, method, .. } = (loop {
             match far_a.read() {
@@ -497,6 +502,7 @@ async fn a_call_on_an_object_given_up_is_cancelled_at_its_owner() {
             args: data(json!([])),
             sync: false,
             awaited: true,
+            settled: false,
         });
         let forwarded = loop {
             match far_a.read() {
@@ -542,6 +548,7 @@ async fn an_object_stays_callable_through_its_relay_alone() {
             args: data(json!([2])),
             sync: false,
             awaited: true,
+            settled: false,
         });
         let (id, args) = loop {
             match far_a.read() {
@@ -650,6 +657,7 @@ async fn a_host_service_calling_another_sessions_object_rebases_its_chain() {
             args: data(json!([])),
             sync: false,
             awaited: true,
+            settled: false,
         });
         // Its answer is a future; awaited, it runs.
         let Frame::Return { value, .. } = far_b.read() else {
@@ -714,6 +722,7 @@ async fn a_future_sent_to_another_session_has_its_origin_rebased() {
             args: data(json!([])),
             sync: false,
             awaited: true,
+            settled: false,
         });
         let Frame::Return { value, .. } = far_a.read() else {
             panic!("return expected")

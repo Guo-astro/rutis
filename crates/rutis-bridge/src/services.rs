@@ -201,17 +201,12 @@ pub(crate) async fn announce(
             if let Some(row) = &row {
                 fields.insert("row".to_owned(), Value::Data(json!(row)));
             }
-            let announced = peer
-                .connection()
-                .invoke_async(
-                    "",
-                    "services.announce",
-                    Value::List(vec![Value::Record(fields)]),
-                )
-                .await;
-            // Settled: an importer may answer once it has provided it.
-            let announced = match announced {
-                Ok(reply) => crate::session::rpc::settle(reply).await,
+            let announced = match peer.connection().invoke_settled(
+                "",
+                "services.announce",
+                Value::List(vec![Value::Record(fields)]),
+            ) {
+                Ok(future) => future.await,
                 Err(error) => Err(error),
             };
             if let Err(error) = announced {
@@ -278,11 +273,14 @@ impl HostDispatch for Remote {
         let source =
             crate::session::rpc::caller().filter(|source| source.tag() != self.session.tag());
         if self.asynchronous.contains(method) {
-            // The far end answers with its own future: wait for that too.
+            // The far end answers with its own future: settle inline when
+            // `settled-invoke` is negotiated, else await the returned future.
             let call = async move {
                 let reply = match call {
-                    Call::Function(reference) => reference.call_async(args).await?,
-                    Call::Method(object, method) => object.call_method_async(&method, args).await?,
+                    Call::Function(reference) => reference.call_settled_async(args).await?,
+                    Call::Method(object, method) => {
+                        object.call_method_settled_async(&method, args).await?
+                    }
                 };
                 crate::session::rpc::settle(reply).await
             };

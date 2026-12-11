@@ -23,7 +23,14 @@ class SocketChannel:
 
     def __init__(self, sock: socket.socket, max_message: int = MAX_MESSAGE):
         self._sock = sock
-        self._reader = sock.makefile("rb")
+        for size in (1_048_576, 262_144):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, size)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
+                break
+            except OSError:
+                continue
+        self._reader = sock.makefile("rb", buffering=65536)
         self._lock = threading.Lock()
         self._max = max_message
         # Why the channel was closed, once it was: a send after that fails

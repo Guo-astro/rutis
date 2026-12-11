@@ -802,6 +802,7 @@ export class Runtime {
         return (async () => { await this.dispose(); await this.client?.drain(); return null })()
       // The logical bus: the host runs a listener here.
       case 'events.call': return this.#bus.call(args[0] ?? {})
+      case 'events.call_batch': return this.#bus.callBatch(args[0] ?? {})
       case 'rows.load': {
         const [key, entry, config, isolate, inject, exports, place] = args
         // A module's name, or a plugin definition this runtime handed over.

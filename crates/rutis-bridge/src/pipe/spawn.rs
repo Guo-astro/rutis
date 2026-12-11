@@ -194,6 +194,7 @@ pub(crate) async fn start(spawn: &Spawn, processes: &Processes) -> Result<Channe
         sender: Box::new(EndedSender {
             sender,
             ended: child.ended.clone(),
+            binary: false,
         }),
         receiver: Box::new(Ended {
             receiver,
@@ -822,8 +823,38 @@ fn cannot_start(spawn: &Spawn, error: std::io::Error) -> ConnectError {
 }
 
 #[cfg(unix)]
+fn tune_unix_socket(stream: &UnixStream) {
+    let fd = stream.as_raw_fd();
+    for &size in &[1_048_576 as libc::c_int, 262_144 as libc::c_int] {
+        // SAFETY: valid open socket fd with stack-allocated c_int option value.
+        let ok_send = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&size as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } == 0;
+        let ok_recv = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&size as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } == 0;
+        if ok_send && ok_recv {
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
 fn socket(stream: UnixStream) -> Result<Channel, ConnectError> {
     stream.set_nonblocking(false).map_err(retryable)?;
+    tune_unix_socket(&stream);
     let reader = stream.try_clone().map_err(retryable)?;
     let closer = Arc::new(crate::pipe::unix::Shut::new(
         stream.try_clone().map_err(retryable)?,
@@ -870,6 +901,14 @@ impl Receiver for Ended {
             }),
         }
     }
+
+    fn supports_binary_framing(&self) -> bool {
+        self.receiver.supports_binary_framing()
+    }
+
+    fn enable_binary_framing(&mut self) {
+        self.receiver.enable_binary_framing();
+    }
 }
 
 /// A process that ends before reading (exiting at once, say) fails the
@@ -878,28 +917,59 @@ impl Receiver for Ended {
 struct EndedSender {
     sender: Box<dyn Sender>,
     ended: Arc<Exit>,
+    binary: bool,
+}
+
+impl EndedSender {
+    fn map_send_error(&self, refused: bool, error: ChannelError) -> ChannelError {
+        if refused {
+            return error;
+        }
+        match self.ended.wait_unless_closed(HANG_GUARD) {
+            Some(status) => ChannelError::Closed {
+                reason: format!("the process {status}"),
+            },
+            None => error,
+        }
+    }
 }
 
 impl Sender for EndedSender {
     fn send(&mut self, message: &[u8]) -> Result<(), ChannelError> {
-        self.sender.send(message).map_err(|error| {
-            // Refused by the framing itself: nothing to do with the process.
-            if lines::refuses(message) {
-                return error;
+        let refused = if self.binary {
+            message.len() > lines::MAX_MESSAGE
+        } else {
+            lines::refuses(message)
+        };
+        self.sender
+            .send(message)
+            .map_err(|error| self.map_send_error(refused, error))
+    }
+
+    fn send_batch(&mut self, messages: &[&[u8]]) -> Result<(), ChannelError> {
+        let refused = messages.iter().any(|message| {
+            if self.binary {
+                message.len() > lines::MAX_MESSAGE
+            } else {
+                lines::refuses(message)
             }
-            // Closed here, before or while waiting: the session ends for
-            // that, and does not wait for the process to be killed.
-            match self.ended.wait_unless_closed(HANG_GUARD) {
-                Some(status) => ChannelError::Closed {
-                    reason: format!("the process {status}"),
-                },
-                None => error,
-            }
-        })
+        });
+        self.sender
+            .send_batch(messages)
+            .map_err(|error| self.map_send_error(refused, error))
     }
 
     fn max_message(&self) -> Option<usize> {
         self.sender.max_message()
+    }
+
+    fn supports_binary_framing(&self) -> bool {
+        self.sender.supports_binary_framing()
+    }
+
+    fn enable_binary_framing(&mut self) {
+        self.binary = true;
+        self.sender.enable_binary_framing();
     }
 }
 
@@ -1425,6 +1495,7 @@ mod tests {
         let mut sender = EndedSender {
             sender: Box::new(Broken),
             ended: exit.clone(),
+            binary: false,
         };
         let (received, receiving) = mpsc::channel();
         std::thread::spawn(move || received.send(receiver.recv().map(|_| ())).unwrap());
@@ -1459,6 +1530,7 @@ mod tests {
         let mut sender = EndedSender {
             sender: Box::new(Broken),
             ended: exit.clone(),
+            binary: false,
         };
         let (sent, sending) = mpsc::channel();
         std::thread::spawn(move || sent.send(sender.send(b"{}")).unwrap());
@@ -1483,6 +1555,7 @@ mod tests {
         let mut sender = EndedSender {
             sender: Box::new(Broken),
             ended: Arc::new(Exit::default()),
+            binary: false,
         };
         assert!(sender.send(b"a\nb").is_err());
     }

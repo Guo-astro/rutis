@@ -23,6 +23,8 @@ mod services;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod values;
+pub(crate) mod wire_bin;
+pub(crate) mod wire_json;
 
 pub use chunks::{CHUNK_SIZE, DEFAULT_MAX_TRANSFER};
 pub use objects::{

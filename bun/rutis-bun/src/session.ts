@@ -74,47 +74,68 @@ export function versionMismatch(far, local, implementation) {
 // own call chain (see `#run`). `sync-stack`: calls run while it waits are
 // stacked on its one thread. `value-<tag>`: it takes all ten tagged values
 // (#308, ./values.ts).
-export const CAPABILITIES = ['reentrant-sync', 'sync-stack', 'chunked', ...VALUE_CAPABILITIES]
+export const CAPABILITIES = ['reentrant-sync', 'sync-stack', 'chunked', 'settled-invoke', 'events-batch', ...VALUE_CAPABILITIES]
 export const ENDPOINT_ID = /^[a-z0-9-]+$/
 
 // The fields each frame op defines (#635). A field outside them is not a
 // session error: a call frame fails only its call, a greeting fails the
 // handshake, and `release`/`cancel` ignore the extras (protocol §9).
 const FRAME_FIELDS = Object.freeze({
-  hello: ['op', 'version', 'endpoint', 'implementation', 'capabilities'],
-  invoke: ['op', 'id', 'path', 'target', 'method', 'args', 'sync', 'awaited'],
-  call: ['op', 'id', 'path', 'reference', 'method', 'args', 'sync', 'awaited'],
-  get: ['op', 'id', 'path', 'reference', 'property', 'sync', 'awaited'],
-  await: ['op', 'id', 'path', 'reference', 'sync', 'awaited'],
-  return: ['op', 'id', 'value'],
-  throw: ['op', 'id', 'error'],
-  release: ['op', 'reference', 'count'],
-  cancel: ['op', 'id'],
-  ack: ['op', 'id'],
+  hello: new Set(['op', 'version', 'endpoint', 'implementation', 'capabilities']),
+  invoke: new Set(['op', 'id', 'path', 'target', 'method', 'args', 'sync', 'awaited']),
+  call: new Set(['op', 'id', 'path', 'reference', 'method', 'args', 'sync', 'awaited']),
+  get: new Set(['op', 'id', 'path', 'reference', 'property', 'sync', 'awaited']),
+  await: new Set(['op', 'id', 'path', 'reference', 'sync', 'awaited']),
+  return: new Set(['op', 'id', 'value']),
+  throw: new Set(['op', 'id', 'error']),
+  release: new Set(['op', 'reference', 'count']),
+  cancel: new Set(['op', 'id']),
+  ack: new Set(['op', 'id']),
 })
+const FRAME_FIELDS_SETTLED = Object.freeze({
+  invoke: new Set(['op', 'id', 'path', 'target', 'method', 'args', 'sync', 'awaited', 'settled']),
+  call: new Set(['op', 'id', 'path', 'reference', 'method', 'args', 'sync', 'awaited', 'settled']),
+})
+const IMPL_FIELDS = new Set(['name', 'version'])
+const ERROR_FIELDS = new Set(['name', 'message', 'graph'])
+const REF_FIELDS = new Set(['id', 'home', 'kind', 'origin'])
 // The field paths a frame carries beyond the ones its op defines. `data`
 // values and error graphs are arbitrary JSON and are not inspected.
-function unknownFrameFields(frame): string[] {
+function unknownFrameFields(frame, allowSettled = false): string[] {
   if (frame === null || typeof frame !== 'object' || Array.isArray(frame)) return []
   const op = typeof frame.op === 'string' ? frame.op : ''
   if (!Object.hasOwn(FRAME_FIELDS, op)) return []
-  const allowed = FRAME_FIELDS[op], out: string[] = []
-  for (const key of Object.keys(frame).sort()) if (!allowed.includes(key)) out.push(key)
-  if (op === 'hello') unknownObjectFields(frame.implementation, ['name', 'version'], 'implementation', out)
+  const allowed = allowSettled && Object.hasOwn(FRAME_FIELDS_SETTLED, op) ? FRAME_FIELDS_SETTLED[op] : FRAME_FIELDS[op]
+  const out: string[] = []
+  let extra: string[] | undefined
+  for (const key in frame) {
+    if (Object.hasOwn(frame, key) && !allowed.has(key)) (extra ??= []).push(key)
+  }
+  if (extra) { extra.sort(); out.push(...extra) }
+  if (op === 'hello') unknownObjectFields(frame.implementation, IMPL_FIELDS, 'implementation', out)
   else if (op === 'invoke' || op === 'call' || op === 'get' || op === 'await') unknownValueFields(frame.args, 'args', out)
   else if (op === 'return') unknownValueFields(frame.value, 'value', out)
-  else if (op === 'throw') unknownObjectFields(frame.error, ['name', 'message', 'graph'], 'error', out)
+  else if (op === 'throw') unknownObjectFields(frame.error, ERROR_FIELDS, 'error', out)
   return out
 }
-function unknownObjectFields(value, allowed: string[], path: string, out: string[]) {
+function unknownObjectFields(value, allowed: Set<string>, path: string, out: string[]) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return
-  for (const key of Object.keys(value).sort()) if (!allowed.includes(key)) out.push(`${path}.${key}`)
+  let extra: string[] | undefined
+  for (const key in value) {
+    if (Object.hasOwn(value, key) && !allowed.has(key)) (extra ??= []).push(`${path}.${key}`)
+  }
+  if (extra) { extra.sort(); out.push(...extra) }
 }
 // A `WireValue`: `{type, value}`, with further fields only in a reference.
 function unknownValueFields(value, path: string, out: string[]) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return
-  for (const key of Object.keys(value).sort()) if (key !== 'type' && key !== 'value') out.push(`${path}.${key}`)
+  let extra: string[] | undefined
+  for (const key in value) {
+    if (Object.hasOwn(value, key) && key !== 'type' && key !== 'value') (extra ??= []).push(`${path}.${key}`)
+  }
+  if (extra) { extra.sort(); out.push(...extra) }
   if (typeof value.type !== 'string' || !Object.hasOwn(value, 'value')) return
+  if (value.type === 'data' || value.type === 'undefined' || value.type === 'signal') return
   const content = value.value
   switch (value.type) {
     case 'list':
@@ -132,7 +153,7 @@ function unknownValueFields(value, path: string, out: string[]) {
       }
       break
     case 'reference':
-      unknownObjectFields(content, ['id', 'home', 'kind', 'origin'], `${path}.value`, out)
+      unknownObjectFields(content, REF_FIELDS, `${path}.value`, out)
       break
   }
 }
@@ -293,16 +314,23 @@ function checkData(value, seen = new Set(), depth = 0) {
   // A function crosses by reference (the branch in `#encode`), so one that
   // reaches here is plain data's neighbour and does not cross; a symbol
   // never does.
+  if (value === undefined) return true
   if (typeof value === 'function') throw why(new TypeError('a function cannot cross between processes'), 'type')
   if (typeof value === 'symbol') throw why(new TypeError('a symbol cannot cross between processes'), 'type')
-  if (typeof value === 'number') { if (!Number.isFinite(value)) throw notFinite(value); return }
-  if (value === null || typeof value !== 'object') return
+  if (typeof value === 'number') { if (!Number.isFinite(value)) throw notFinite(value); return false }
+  if (value === null || typeof value !== 'object') return false
   if (seen.has(value)) throw cyclic()
   if (depth >= MAX_DEPTH) throw tooDeep()
   if (!Array.isArray(value) && ![Object.prototype, null].includes(Object.getPrototypeOf(value))) throw new TypeError(`a ${value.constructor?.name ?? 'value'} cannot cross between processes: pass plain data instead`)
   seen.add(value)
-  for (const item of Object.values(value)) checkData(item, seen, depth + 1)
+  let hasUndefined = false
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) if (checkData(value[i], seen, depth + 1)) hasUndefined = true
+  } else {
+    for (const key in value) if (Object.hasOwn(value, key) && checkData(value[key], seen, depth + 1)) hasUndefined = true
+  }
   seen.delete(value)
+  return hasUndefined
 }
 
 class RemotePromise extends Promise<any> {
@@ -429,6 +457,8 @@ export class Session {
     return /^(s[0-9]+\/)?[a-z0-9-]+:[1-9][0-9]*$/.test(id)
   }
   #path() { return this.#syncPath ?? this.#context.getStore() ?? [] }
+  #hasUndefined = false
+  #stringify(frame) { return this.#hasUndefined ? encode(frame) : JSON.stringify(frame) }
   #write(frame) { if (this.#closed) throw this.#closed; this.#transmit(encode(frame)) }
   // The largest message this side may send: the channel's `maxMessage`, or
   // the session's `maxTransfer` when the far end takes chunks (#1361). The
@@ -513,7 +543,7 @@ export class Session {
       enter()
       try { return { type: 'record', value: Object.fromEntries(Object.entries(value).map(([key, item]) => [key, item === undefined ? { type: 'data', value: null } : this.#encode(item, grants, business, depth + 1, seen)])) } } finally { leave() }
     }
-    checkData(value, new Set(), depth)
+    if (checkData(value, new Set(), depth)) this.#hasUndefined = true
     return { type: 'data', value }
   }
   // A Date, binary data, a Map, a Set, a bigint or an SDK constructor's
@@ -717,10 +747,11 @@ export class Session {
     if (!record) throw new Error('not an imported reference')
     this.#finalizer.unregister(record); this.#release(record)
   }
-  #request(op, fields, args, finish, origin = [], sync = false, site = callSite(), described?, awaited = true) {
+  #request(op, fields, args, finish, origin = [], sync = false, site = callSite(), described?, awaited = true, settled = false) {
     // `site`: where the plugin's code made the call, the stack an error it
     // gets back has and what it adds when thrown on (§4.4).
     const id = this.#allocate(), grants = []
+    this.#hasUndefined = false
     try {
       const call = () => describeCall(op, fields)
       const frame: any = { op, id, path: [...new Set([...this.#path(), ...origin])], ...fields, ...(op === 'await' ? {} : { args: this.#encodeArgs(args, grants, call, described?.payload) }) }
@@ -730,7 +761,8 @@ export class Session {
       // The caller will not wait for this result: no wait edge (SESS-83).
       // Absent means it will, the conservative reading.
       if (!awaited) frame.awaited = false
-      const encoded = encode(frame)
+      if (settled && (op === 'invoke' || op === 'call') && this.supports('settled-invoke')) frame.settled = true
+      const encoded = this.#stringify(frame)
       // Over the limit, only this call fails, before it is sent (#675). The
       // limit is the channel's, or the reassembly cap when the far end
       // declared `chunked` (#1361).
@@ -785,19 +817,19 @@ export class Session {
     const at = this.#unanswered.lastIndexOf(id)
     if (at >= 0) this.#unanswered.splice(at, 1)
   }
-  #requestAsync(op, fields, args, origin, described?) {
+  #requestAsync(op, fields, args, origin, described?, settled = false) {
     // Taken here, before the Promise's executor adds its frame.
     const site = callSite()
     return new Promise((resolve, reject) => {
       const done = this.#outgoing?.()
       const finish = result => { done?.(); if (result.ok) resolve(result.value); else reject(result.value) }
-      try { this.#request(op, fields, args, finish, origin, false, site, described) } catch (error) { done?.(); throw error }
+      try { this.#request(op, fields, args, finish, origin, false, site, described, true, settled) } catch (error) { done?.(); throw error }
     })
   }
   invoke(target, method, args, described?) { return this.#requestSync('invoke', { target, method }, args, described) }
   // Promise assimilation here is intentional: this is the generated async
   // method API. Synchronous invoke returns the Promise reference itself.
-  invokeAsync(target, method, args, described?) { return this.#requestAsync('invoke', { target, method }, args, undefined, described) }
+  invokeAsync(target, method, args, described?) { return this.#requestAsync('invoke', { target, method }, args, undefined, described, true) }
   // Send a call nobody waits for; `answered({ ok, value })` is told its
   // reply as the reply's frame is taken, before the next frame (or the
   // session's end), not on a later tick (events protocol §5.5). Its frame
@@ -880,7 +912,7 @@ export class Session {
       if (!this.#handshake) throw new Error('request before protocol handshake')
       // #635: unknown fields do not end the session. A reply's fails only
       // the call waiting for it; `release`/`cancel` ignore theirs.
-      const ignored = unknownFrameFields(frame)
+      const ignored = unknownFrameFields(frame, this.supports('settled-invoke'))
       if (ignored.length && (frame.op === 'return' || frame.op === 'throw')) {
         if (frame.op === 'throw' && (typeof frame.error?.name !== 'string' || typeof frame.error.message !== 'string')) throw new Error('invalid error')
         const pending = this.#pending.get(frame.id)
@@ -942,6 +974,7 @@ export class Session {
       }
       if (!['invoke', 'call', 'get', 'await'].includes(frame.op) || typeof frame.id !== 'string' || !frame.id.startsWith(this.#remote) || !Array.isArray(frame.path) || frame.path.some(id => typeof id !== 'string') || frame.path.includes(frame.id)) throw new Error('invalid invocation')
       if (frame.awaited !== undefined && typeof frame.awaited !== 'boolean') throw new Error('invalid awaited')
+      if (frame.settled !== undefined && typeof frame.settled !== 'boolean') throw new Error('invalid settled')
       const digits = frame.id.slice(this.#remote.length), sequence = Number(digits)
       if (!/^[1-9][0-9]*$/.test(digits) || !Number.isSafeInteger(sequence) || sequence <= this.#received) throw new Error('invalid or repeated invocation identity')
       this.#received = sequence
@@ -1038,6 +1071,13 @@ export class Session {
             this.#promiseCalls.set(value, call)
             value.then(() => this.#signals.delete(call), () => this.#signals.delete(call))
           }
+          if (frame.settled === true && value instanceof Promise) {
+            value.then(
+              settled => this.#respond(frame.id, { ok: true, value: settled }, business, call),
+              error => this.#respond(frame.id, { ok: false, value: error }, business, call),
+            )
+            return
+          }
           this.#respond(frame.id, { ok: true, value }, business, call)
         } catch (value) { this.#respond(frame.id, { ok: false, value }, business, call) }
       })
@@ -1064,9 +1104,10 @@ export class Session {
     try {
       if (this.#closed) return
       let frame
+      this.#hasUndefined = false
       try {
         frame = result.ok ? { op: 'return', id, value: this.#encode(result.value, grants, business) } : { op: 'throw', id, error: encodeError(result.value) }
-        frame = encode(frame)
+        frame = result.ok ? this.#stringify(frame) : encode(frame)
       } catch (error) {
         this.#rollback(grants); grants.length = 0
         frame = encode({ op: 'throw', id, error: encodeError(result.ok ? ofResult(error, call) : error) })

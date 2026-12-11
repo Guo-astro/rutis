@@ -54,7 +54,14 @@ ENDPOINT_PROTOCOL = 5
 # waits are stacked on its one thread; `chunked`: it reassembles `chunk`
 # frames carrying a frame over the channel's limit (#1363); `value-<tag>`:
 # it takes every tagged value (#308, `rutis._values`).
-CAPABILITIES = ["reentrant-sync", "sync-stack", "chunked", *_values.CAPABILITIES]
+CAPABILITIES = [
+    "reentrant-sync",
+    "sync-stack",
+    "chunked",
+    "settled-invoke",
+    "events-batch",
+    *_values.CAPABILITIES,
+]
 IMPLEMENTATION = {"name": "rutis", "version": "0.25.2"}
 
 
@@ -452,10 +459,13 @@ def _children(graph: Any, depth: int) -> list:
         return []
 
 
+_JSON_ENCODE = json.JSONEncoder(separators=(",", ":"), allow_nan=False).encode
+
+
 def dumps(frame: dict) -> bytes:
     """Compact JSON; newlines inside strings are escaped, so a frame never
     contains a raw one. The channel frames it."""
-    return json.dumps(frame, separators=(",", ":"), allow_nan=False).encode()
+    return _JSON_ENCODE(frame).encode()
 
 
 _DATA = (type(None), bool, int, float, str)
@@ -596,16 +606,25 @@ def _described(op: str, fields: dict) -> str:
 # unknown to this side (§9). `args` and `value` are values, whose own shape is
 # inspected below; `data` and an error graph are arbitrary JSON, not inspected.
 _ALLOWED_FIELDS = {
-    "hello": ("op", "version", "endpoint", "implementation", "capabilities"),
-    "invoke": ("op", "id", "path", "target", "method", "args", "sync", "awaited"),
-    "call": ("op", "id", "path", "reference", "method", "args", "sync", "awaited"),
-    "get": ("op", "id", "path", "reference", "property", "sync", "awaited"),
-    "await": ("op", "id", "path", "reference", "sync", "awaited"),
-    "return": ("op", "id", "value"),
-    "throw": ("op", "id", "error"),
-    "release": ("op", "reference", "count"),
-    "cancel": ("op", "id"),
+    "hello": frozenset(("op", "version", "endpoint", "implementation", "capabilities")),
+    "invoke": frozenset(("op", "id", "path", "target", "method", "args", "sync", "awaited")),
+    "call": frozenset(("op", "id", "path", "reference", "method", "args", "sync", "awaited")),
+    "get": frozenset(("op", "id", "path", "reference", "property", "sync", "awaited")),
+    "await": frozenset(("op", "id", "path", "reference", "sync", "awaited")),
+    "return": frozenset(("op", "id", "value")),
+    "throw": frozenset(("op", "id", "error")),
+    "release": frozenset(("op", "reference", "count")),
+    "cancel": frozenset(("op", "id")),
+    "ack": frozenset(("op", "id")),
 }
+_ALLOWED_SETTLED = {
+    "invoke": _ALLOWED_FIELDS["invoke"] | frozenset(("settled",)),
+    "call": _ALLOWED_FIELDS["call"] | frozenset(("settled",)),
+}
+_IMPL_FIELDS = frozenset(("name", "version"))
+_ERROR_FIELDS = frozenset(("name", "message", "graph"))
+_REF_FIELDS = frozenset(("id", "home", "kind", "origin"))
+_VALUE_FIELDS = frozenset(("type", "value"))
 
 
 def _quoted_fields(fields: list) -> str:
@@ -613,7 +632,7 @@ def _quoted_fields(fields: list) -> str:
     return ", ".join(f'"{field}"' for field in fields)
 
 
-def _unknown_fields(frame: Any) -> list:
+def _unknown_fields(frame: Any, allow_settled: bool = False) -> list:
     """The field paths `frame` carries beyond the ones its `op` defines
     (session protocol §9): top-level keys (`trace`) and, inside the parts
     whose shape the protocol knows, their fields (`args.value.x`,
@@ -622,23 +641,25 @@ def _unknown_fields(frame: Any) -> list:
     if not isinstance(frame, dict):
         return []
     op = frame.get("op")
-    allowed = _ALLOWED_FIELDS.get(op) if isinstance(op, str) else None
+    if not isinstance(op, str):
+        return []
+    allowed = _ALLOWED_SETTLED.get(op) if allow_settled and op in _ALLOWED_SETTLED else _ALLOWED_FIELDS.get(op)
     if allowed is None:
         return []
-    out = [key for key in sorted(frame) if key not in allowed]
+    out = [] if frame.keys() <= allowed else [key for key in sorted(frame) if key not in allowed]
     if op == "hello":
-        _unknown_object_fields(frame.get("implementation"), ("name", "version"), "implementation", out)
+        _unknown_object_fields(frame.get("implementation"), _IMPL_FIELDS, "implementation", out)
     elif op in ("invoke", "call", "get", "await"):
         _unknown_value_fields(frame.get("args"), "args", out)
     elif op == "return":
         _unknown_value_fields(frame.get("value"), "value", out)
     elif op == "throw":
-        _unknown_object_fields(frame.get("error"), ("name", "message", "graph"), "error", out)
+        _unknown_object_fields(frame.get("error"), _ERROR_FIELDS, "error", out)
     return out
 
 
-def _unknown_object_fields(value: Any, allowed: tuple, path: str, out: list) -> None:
-    if not isinstance(value, dict):
+def _unknown_object_fields(value: Any, allowed: frozenset, path: str, out: list) -> None:
+    if not isinstance(value, dict) or value.keys() <= allowed:
         return
     for key in sorted(value):
         if key not in allowed:
@@ -650,11 +671,14 @@ def _unknown_value_fields(value: Any, path: str, out: list) -> None:
     reference, beyond its four fields (session protocol §2.2)."""
     if not isinstance(value, dict):
         return
-    for key in sorted(value):
-        if key not in ("type", "value"):
-            out.append(f"{path}.{key}")
+    if not (value.keys() <= _VALUE_FIELDS):
+        for key in sorted(value):
+            if key not in _VALUE_FIELDS:
+                out.append(f"{path}.{key}")
     kind = value.get("type")
     if not isinstance(kind, str) or "value" not in value:
+        return
+    if kind == "data" or kind == "undefined" or kind == "signal":
         return
     content = value["value"]
     if kind in ("list", "set"):
@@ -672,7 +696,7 @@ def _unknown_value_fields(value: Any, path: str, out: list) -> None:
             for name in sorted(content):
                 _unknown_value_fields(content[name], f"{path}.value.{name}", out)
     elif kind == "reference":
-        _unknown_object_fields(content, ("id", "home", "kind", "origin"), f"{path}.value", out)
+        _unknown_object_fields(content, _REF_FIELDS, f"{path}.value", out)
 
 
 BAD_VALUE = "bad-value"
@@ -1135,8 +1159,9 @@ class Peer:
         with self._cv:
             self._inbox.append(item)
             self._cv.notify_all()
-            wake = not self._wake_pending
-            self._wake_pending = True
+            wake = not self._wake_pending and self._blocking == 0
+            if wake:
+                self._wake_pending = True
         if wake:
             try:
                 self.loop.call_soon_threadsafe(self._drain)
@@ -1605,6 +1630,7 @@ class Peer:
         described: str | None = None,
         payload: str | None = None,
         awaited: bool = True,
+        settled: bool = False,
     ) -> str:
         call = self._allocate()
         grants: list = []
@@ -1619,6 +1645,8 @@ class Peer:
             # (SESS-83). Absent means it will, the conservative reading.
             if not awaited:
                 frame["awaited"] = False
+            if settled and op in ("invoke", "call") and self.supports("settled-invoke"):
+                frame["settled"] = True
             described = described or _described(op, fields)
             if op != "await":
                 frame["args"] = self._encode_args(args, grants, described, payload)
@@ -1705,6 +1733,13 @@ class Peer:
         finally:
             self._blocking -= 1
             self._waiting.pop()
+            if self._blocking == 0:
+                with self._cv:
+                    has_more = bool(self._inbox) and not self._wake_pending
+                    if has_more:
+                        self._wake_pending = True
+                if has_more:
+                    self.loop.call_soon(self._drain)
             if not self._waiting:
                 for job in list(self._queued):
                     self.loop.call_soon(self._run, job)
@@ -1714,7 +1749,13 @@ class Peer:
         return value
 
     async def _request_async(
-        self, op: str, fields: dict, args: Any, origin: list | None = None, payload: str | None = None
+        self,
+        op: str,
+        fields: dict,
+        args: Any,
+        origin: list | None = None,
+        payload: str | None = None,
+        settled: bool = False,
     ) -> Any:
         future = self.loop.create_future()
 
@@ -1727,7 +1768,7 @@ class Peer:
             else:
                 future.set_exception(value)
 
-        call = self._request(op, fields, args, finish, origin, payload=payload)
+        call = self._request(op, fields, args, finish, origin, payload=payload, settled=settled)
         try:
             return await future
         except asyncio.CancelledError:
@@ -1744,7 +1785,14 @@ class Peer:
         return self._call_sync("invoke", {"target": target, "method": method}, args, payload)
 
     async def call_async(self, target: str, method: str, args: list, payload: str | None = None) -> Any:
-        result = await self._request_async("invoke", {"target": target, "method": method}, args, None, payload)
+        result = await self._request_async(
+            "invoke",
+            {"target": target, "method": method},
+            args,
+            None,
+            payload,
+            settled=True,
+        )
         if isinstance(result, RemoteFuture):
             result = await result
         return result
@@ -1917,7 +1965,7 @@ class Peer:
         # Unknown fields fail by the frame's scope, never the session (#635,
         # session protocol §9): the handshake for `hello`, the call for a call
         # or reply frame, nothing for `release`/`cancel`.
-        unknown = _unknown_fields(frame)
+        unknown = _unknown_fields(frame, allow_settled=self.supports("settled-invoke"))
         if op == "hello":
             if unknown:
                 raise ValueError(f"incompatible session: unknown field {_quoted_fields(unknown)} in hello")
@@ -2026,6 +2074,8 @@ class Peer:
             raise ValueError("invalid property")
         if "awaited" in frame and not isinstance(frame["awaited"], bool):
             raise ValueError("invalid awaited")
+        if "settled" in frame and not isinstance(frame["settled"], bool):
+            raise ValueError("invalid settled")
         if unknown:
             # The extra field fails this call alone; its id was taken above,
             # as a call's is, so a repeat does not run it later.
@@ -2157,7 +2207,16 @@ class Peer:
                             value.add_done_callback(lambda _done: self._settled())
                         else:
                             self._settled()
-                self._respond(call, (True, value), business, _described(frame["op"], frame))
+                described = _described(frame["op"], frame)
+                if frame.get("settled") is True and asyncio.isfuture(value):
+                    if value.done():
+                        self._respond(call, _outcome(value), business, described)
+                    else:
+                        value.add_done_callback(
+                            lambda done: self._respond(call, _outcome(done), business, described)
+                        )
+                else:
+                    self._respond(call, (True, value), business, described)
             except BaseException as error:  # noqa: BLE001 - every failure is the caller's
                 self._respond(call, (False, error), business, _described(frame["op"], frame))
         finally:

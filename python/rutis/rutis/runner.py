@@ -67,7 +67,7 @@ from ._unhandled import (
     unhandled_error,
 )
 from .events import Bus, Emitter, check_scope, discard, plain, reserved, start
-from .peer import UNDEFINED, AsyncListener, BindingError, LoadError, Peer, RemoteFuture, encode_error
+from .peer import UNDEFINED, AggregateError, AsyncListener, BindingError, LoadError, Peer, RemoteFuture, encode_error
 
 # rows.announce: services rows provide without declaring them are announced
 # with their methods.
@@ -1449,9 +1449,123 @@ class Runtime:
             following = request.get("next")
             # Started at once, as on the fast path.
             args.append(lambda: start(_next(following)))
-        elif mode not in ("emit", "parallel", "serial"):
+            return self._invocation(entry, name, mode, args)
+        if mode not in ("emit", "parallel", "serial"):
             raise ValueError(f"unknown event mode {mode}")
+        # Fast path for synchronous listeners: run inline without spawning an
+        # asyncio.Task or exporting a RemoteFuture when the listener does not
+        # return an awaitable.
+        if entry.kind != "async":
+            token = current_row.set(entry.row)
+            try:
+                value = entry.listener(*args)
+            finally:
+                current_row.reset(token)
+            if not inspect.isawaitable(value):
+                return UNDEFINED if mode == "emit" else value
+            return self._await_invocation(entry, mode, value)
         return self._invocation(entry, name, mode, args)
+
+    async def _await_invocation(self, entry, mode: str, awaitable: Any) -> Any:
+        task = asyncio.current_task()
+        if task is not None:
+            self.bus.track(entry.row, task)
+        current_row.set(entry.row)
+        try:
+            value = await _settle(awaitable)
+        except asyncio.CancelledError:
+            if mode != "emit":
+                raise
+            return UNDEFINED
+        return UNDEFINED if mode == "emit" else value
+
+    def _call_batch(self, request: Any) -> Any:
+        """`events.call_batch`: run a contiguous batch of local listeners for
+        one dispatch in a single IPC round-trip (`events-batch`)."""
+        if not isinstance(request, dict):
+            raise ValueError("invalid events.call_batch")
+        listeners = request.get("listeners")
+        name = request.get("name")
+        mode = request.get("mode")
+        if not isinstance(listeners, list) or not all(isinstance(item, str) for item in listeners):
+            raise ValueError("invalid events.call_batch listeners")
+        raw_args = request.get("args")
+        args = [plain(arg) for arg in raw_args] if isinstance(raw_args, list) else []
+        if mode == "bail":
+            for listener_id in listeners:
+                result = self._call_listener(
+                    {"listener": listener_id, "name": name, "mode": mode, "args": args}
+                )
+                if result is not None and result is not UNDEFINED and result is not False:
+                    return result
+            return UNDEFINED
+        if mode == "serial":
+            for idx, listener_id in enumerate(listeners):
+                result = self._call_listener(
+                    {"listener": listener_id, "name": name, "mode": mode, "args": args}
+                )
+                if inspect.isawaitable(result):
+                    return self._finish_serial_batch(listeners[idx + 1 :], name, args, result)
+                if result is not None and result is not UNDEFINED and result is not False:
+                    return result
+            return UNDEFINED
+        if mode == "parallel":
+            pending: list[tuple[int, Any]] = []
+            errors: list[tuple[int, BaseException]] = []
+            for idx, listener_id in enumerate(listeners):
+                try:
+                    result = self._call_listener(
+                        {"listener": listener_id, "name": name, "mode": mode, "args": args}
+                    )
+                except BaseException as error:  # noqa: BLE001
+                    errors.append((idx, error))
+                    continue
+                if inspect.isawaitable(result):
+                    pending.append((idx, start(result)))
+            if not pending:
+                if not errors:
+                    return UNDEFINED
+                if len(errors) == 1:
+                    raise errors[0][1]
+                raise AggregateError(
+                    [err for _i, err in sorted(errors, key=lambda pair: pair[0])],
+                    f"parallel dispatch of {name} failed",
+                )
+            return self._finish_parallel_batch(name, pending, errors)
+        raise ValueError(f"unknown event mode {mode}")
+
+    async def _finish_serial_batch(
+        self, remaining: list[str], name: Any, args: list, first: Any
+    ) -> Any:
+        result = await _settle(first)
+        if result is not None and result is not UNDEFINED and result is not False:
+            return result
+        for listener_id in remaining:
+            result = self._call_listener(
+                {"listener": listener_id, "name": name, "mode": "serial", "args": args}
+            )
+            if inspect.isawaitable(result):
+                result = await _settle(result)
+            if result is not None and result is not UNDEFINED and result is not False:
+                return result
+        return UNDEFINED
+
+    async def _finish_parallel_batch(
+        self, name: Any, pending: list[tuple[int, Any]], errors: list[tuple[int, BaseException]]
+    ) -> Any:
+        for idx, task in pending:
+            try:
+                await task
+            except BaseException as error:  # noqa: BLE001
+                errors.append((idx, error))
+        if not errors:
+            return UNDEFINED
+        if len(errors) == 1:
+            raise errors[0][1]
+        raise AggregateError(
+            [err for _i, err in sorted(errors, key=lambda pair: pair[0])],
+            f"parallel dispatch of {name} failed",
+        )
 
     def _gone_listener(self, request: dict, mode: Any) -> Any:
         """What a listener withdrawn here answers a call already on its way
@@ -1526,6 +1640,8 @@ class Runtime:
     def _control(self, method: str, args: Any) -> Any:
         if method == "events.call":
             return self._call_listener(args[0] if args else None)
+        if method == "events.call_batch":
+            return self._call_batch(args[0] if args else None)
         if method == "mount":
             # The runtime's name, which filters see in this process's
             # listeners' descriptors.

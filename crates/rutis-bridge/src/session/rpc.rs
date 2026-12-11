@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
 
 /// The locks the shuttle models interleave (#628): a call's table, the
@@ -28,8 +28,8 @@ use crate::session::chunks::{self, Chunk};
 pub use crate::session::protocol::Implementation;
 use crate::session::protocol::{Frame, Kind, WireValue};
 use crate::session::values::{
-    base64_decode, base64_encode, check_keys, holds_beyond_safe, BigInt, Date, DateTime, Decimal,
-    Instant, TimeOfDay, Uuid,
+    base64_decode, check_keys, holds_beyond_safe, BigInt, Date, DateTime, Decimal, Instant,
+    TimeOfDay, Uuid,
 };
 use crate::session::{Error, Handshake};
 
@@ -332,6 +332,20 @@ impl Reference {
             ReferenceInner::Home(_) => Err(not_callable()),
         }
     }
+    pub(crate) async fn call_settled_async(&self, args: Value) -> Reply {
+        match &self.0 {
+            ReferenceInner::Local(object) => object.call(args),
+            ReferenceInner::Remote(import) => {
+                let connection = import.connection()?;
+                forwarded_async(
+                    &connection,
+                    connection.request_async_settled(Operation::Call(import.id, None, args)),
+                )
+                .await
+            }
+            ReferenceInner::Home(_) => Err(not_callable()),
+        }
+    }
     /// For an object with methods from another session: the far end it
     /// came from, as messages name it (#687).
     pub(crate) fn object_source(&self) -> Option<&str> {
@@ -364,6 +378,16 @@ impl Reference {
         forwarded_async(
             &connection,
             connection.request_async(Operation::Call(import.id, Some(method.into()), args)),
+        )
+        .await
+        .map_err(|error| import.gone(error))
+    }
+    pub(crate) async fn call_method_settled_async(&self, method: &str, args: Value) -> Reply {
+        let import = self.remote_object()?;
+        let connection = import.connection().map_err(|error| import.gone(error))?;
+        forwarded_async(
+            &connection,
+            connection.request_async_settled(Operation::Call(import.id, Some(method.into()), args)),
         )
         .await
         .map_err(|error| import.gone(error))
@@ -477,7 +501,7 @@ impl Background {
         })
     }
 }
-struct Object {
+pub(super) struct Object {
     executor: Executor,
     body: Body,
     business: bool,
@@ -641,6 +665,32 @@ impl Object {
              produces it (synchronous calls)"
                 .into(),
         ))
+    }
+    /// Poll this future once eagerly on the calling thread; returns
+    /// `Some(reply)` if it resolved immediately without needing a task spawn.
+    fn try_poll_ready(&self, path: &[String], source: Option<Connection>) -> Option<Reply> {
+        let Body::Future(state) = &self.body else {
+            return None;
+        };
+        if let Some(result) = state.result.borrow().clone() {
+            return Some(result);
+        }
+        let mut pending = state.future.lock().unwrap();
+        let mut future = pending.pending.take()?;
+        drop(pending);
+        let _path = PathGuard::enter(path.to_vec());
+        let _caller = source.map(CallerGuard::enter);
+        let waker = Waker::noop();
+        match poll_future(&mut future, &mut Context::from_waker(waker)) {
+            Poll::Ready(result) => {
+                state.result.send_replace(Some(result.clone()));
+                Some(result)
+            }
+            Poll::Pending => {
+                state.future.lock().unwrap().pending = Some(future);
+                None
+            }
+        }
     }
     /// Wait for this future, run (if it is not yet) with `path` as its
     /// chain and `source` as its [`caller`]: the session that awaits it
@@ -1162,7 +1212,7 @@ enum Operation {
     Get(u64, String),
     Await(u64, Vec<String>),
 }
-enum Accepted {
+pub(super) enum Accepted {
     Invoke(String, String, Value),
     Call(Arc<Object>, Value),
     Await(Arc<Object>),
@@ -1182,6 +1232,9 @@ struct Incoming {
     /// The caller says it will wait for this call's result (SESS-83):
     /// absent on the frame means true.
     awaited: bool,
+    /// The caller asked this side to settle any returned future directly on
+    /// this call id (capability `settled-invoke`).
+    settled: bool,
     _flight: Option<Flight>,
 }
 impl Incoming {
@@ -1293,6 +1346,13 @@ pub struct Endpoint {
     pub capabilities: Vec<String>,
 }
 
+/// Capability enabling compact binary wire encoding (`wire_bin`).
+pub(crate) const BINARY_V1: &str = crate::session::wire_bin::CAPABILITY;
+/// Capability enabling direct server-side future settling on `invoke`/`call`.
+pub(crate) const SETTLED_INVOKE: &str = "settled-invoke";
+/// Capability enabling batched same-session remote event dispatch (`events.call_batch`).
+pub(crate) const EVENTS_BATCH: &str = "events-batch";
+
 impl Endpoint {
     /// This implementation (rutis-bridge), as `local`, with what it
     /// supports.
@@ -1304,11 +1364,18 @@ impl Endpoint {
                 name: "rutis-bridge".into(),
                 version: env!("CARGO_PKG_VERSION").into(),
             },
-            capabilities: ["reentrant-sync", PLUGINS_CAPABILITY, chunks::CHUNKED]
-                .into_iter()
-                .chain(VALUE_CAPABILITIES)
-                .map(String::from)
-                .collect(),
+            capabilities: [
+                "reentrant-sync",
+                PLUGINS_CAPABILITY,
+                chunks::CHUNKED,
+                BINARY_V1,
+                SETTLED_INVOKE,
+                EVENTS_BATCH,
+            ]
+            .into_iter()
+            .chain(VALUE_CAPABILITIES)
+            .map(String::from)
+            .collect(),
         }
     }
 
@@ -1456,7 +1523,7 @@ fn is_ordered_op(method: &str) -> bool {
 fn inline_event_op(method: &str, args: &Value) -> bool {
     match method {
         "events.on" | "events.off" | "rows.ended" => true,
-        "events.dispatch" | "events.call" => {
+        "events.dispatch" | "events.call" | "events.call_batch" => {
             let first = match args {
                 Value::List(items) => items.first(),
                 _ => None,
@@ -1524,6 +1591,12 @@ struct SessionState {
     /// The far end's `events.*` operations, run one after another in
     /// arrival order by one task, never on the reader ([`Ordered`]).
     ordered: SeamMutex<Ordered>,
+    /// Negotiated `binary-v1` wire encoding (active after both hellos).
+    binary_mode: AtomicBool,
+    /// Negotiated `settled-invoke` capability.
+    settled_invoke: AtomicBool,
+    /// Negotiated `events-batch` capability.
+    events_batch: AtomicBool,
 }
 
 /// The event operations of a session waiting for their turn (events
@@ -1623,13 +1696,20 @@ enum Outgoing {
         /// The transport's message limit: each chunk frame fits it.
         limit: usize,
     },
+    BinaryChunked {
+        bytes: Vec<u8>,
+        transfer: String,
+        limit: usize,
+    },
+    EnableBinaryFraming,
 }
 
 impl Outgoing {
     fn len(&self) -> usize {
         match self {
             Self::Frame(bytes) => bytes.len(),
-            Self::Chunked { bytes, .. } => bytes.len(),
+            Self::Chunked { bytes, .. } | Self::BinaryChunked { bytes, .. } => bytes.len(),
+            Self::EnableBinaryFraming => 0,
         }
     }
 }
@@ -1664,8 +1744,10 @@ impl Outbound {
 /// closer wakes it, `pipe::lines`); the thread is let go of then, never
 /// waited for.
 fn write_frames(outbound: Arc<Outbound>, mut sender: Box<dyn Sender>, channel: Weak<SessionState>) {
+    let mut batch: Vec<Vec<u8>> = Vec::with_capacity(32);
     loop {
-        let outgoing = {
+        batch.clear();
+        let non_frame = {
             let mut queued = outbound
                 .queued
                 .lock()
@@ -1674,9 +1756,24 @@ fn write_frames(outbound: Arc<Outbound>, mut sender: Box<dyn Sender>, channel: W
                 if queued.closed {
                     return;
                 }
-                if let Some(outgoing) = queued.frames.pop_front() {
-                    queued.bytes -= outgoing.len();
-                    break outgoing;
+                if let Some(first) = queued.frames.pop_front() {
+                    queued.bytes -= first.len();
+                    match first {
+                        Outgoing::Frame(bytes) => {
+                            batch.push(bytes);
+                            while batch.len() < 32
+                                && matches!(queued.frames.front(), Some(Outgoing::Frame(_)))
+                            {
+                                let Some(Outgoing::Frame(next)) = queued.frames.pop_front() else {
+                                    unreachable!()
+                                };
+                                queued.bytes -= next.len();
+                                batch.push(next);
+                            }
+                            break None;
+                        }
+                        other => break Some(other),
+                    }
                 }
                 queued = outbound
                     .ready
@@ -1685,36 +1782,71 @@ fn write_frames(outbound: Arc<Outbound>, mut sender: Box<dyn Sender>, channel: W
             }
         };
         // A failure closes the session, whatever the message.
-        let result = match outgoing {
-            Outgoing::Frame(bytes) => sender.send(&bytes),
-            Outgoing::Chunked {
-                bytes,
-                transfer,
-                limit,
-            } => {
-                let mut result = Ok(());
-                for chunk in Chunk::frames(&bytes, limit, &transfer) {
-                    match serde_json::to_vec(&chunk) {
-                        Ok(encoded) if encoded.len() <= limit => result = sender.send(&encoded),
-                        Ok(encoded) => {
-                            result = Err(ChannelError::Closed {
-                                reason: format!(
-                                    "a chunk frame would be {} bytes, over the channel's limit of {limit} bytes",
-                                    encoded.len()
-                                ),
-                            });
-                        }
-                        Err(error) => {
-                            result = Err(ChannelError::Closed {
-                                reason: error.to_string(),
-                            });
-                        }
-                    }
-                    if result.is_err() {
-                        break;
-                    }
+        let result = if !batch.is_empty() {
+            if batch.len() == 1 {
+                sender.send(&batch[0])
+            } else {
+                let slices: Vec<&[u8]> = batch.iter().map(Vec::as_slice).collect();
+                sender.send_batch(&slices)
+            }
+        } else {
+            match non_frame.expect("either batch or control item") {
+                Outgoing::Frame(_) => unreachable!(),
+                Outgoing::EnableBinaryFraming => {
+                    sender.enable_binary_framing();
+                    Ok(())
                 }
-                result
+                Outgoing::BinaryChunked {
+                    bytes,
+                    transfer,
+                    limit,
+                } => {
+                    let size = crate::session::wire_bin::chunk_slice_size(limit, &transfer).max(1);
+                    let total = bytes.len().div_ceil(size).max(1);
+                    let mut result = Ok(());
+                    for (seq, slice) in bytes.chunks(size).enumerate() {
+                        let encoded = crate::session::wire_bin::encode_chunk(
+                            &transfer,
+                            seq as u64,
+                            seq + 1 == total,
+                            slice,
+                        );
+                        result = sender.send(&encoded);
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                    result
+                }
+                Outgoing::Chunked {
+                    bytes,
+                    transfer,
+                    limit,
+                } => {
+                    let mut result = Ok(());
+                    for chunk in Chunk::frames(&bytes, limit, &transfer) {
+                        match serde_json::to_vec(&chunk) {
+                            Ok(encoded) if encoded.len() <= limit => result = sender.send(&encoded),
+                            Ok(encoded) => {
+                                result = Err(ChannelError::Closed {
+                                    reason: format!(
+                                        "a chunk frame would be {} bytes, over the channel's limit of {limit} bytes",
+                                        encoded.len()
+                                    ),
+                                });
+                            }
+                            Err(error) => {
+                                result = Err(ChannelError::Closed {
+                                    reason: error.to_string(),
+                                });
+                            }
+                        }
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                    result
+                }
             }
         };
         if let Err(error) = result {
@@ -1815,6 +1947,9 @@ impl Connection {
                 changed: Notify::new(),
             }),
             ordered: SeamMutex::default(),
+            binary_mode: AtomicBool::new(false),
+            settled_invoke: AtomicBool::new(false),
+            events_batch: AtomicBool::new(false),
         }))
     }
     /// The runtime the session was opened on, which runs its tasks.
@@ -1841,7 +1976,7 @@ impl Connection {
     pub(crate) fn open_with(
         channel: Channel,
         dispatch: Arc<dyn Dispatch>,
-        endpoint: Endpoint,
+        mut endpoint: Endpoint,
         options: SessionOptions,
     ) -> Result<Self, Error> {
         let Channel {
@@ -1849,6 +1984,9 @@ impl Connection {
             mut receiver,
             closer,
         } = channel;
+        if !sender.supports_binary_framing() || !receiver.supports_binary_framing() {
+            endpoint.capabilities.retain(|c| c != BINARY_V1);
+        }
         let max_message = sender.max_message();
         let local_prefix = format!("{}:", endpoint.local);
         let hello = endpoint.hello_bytes();
@@ -1887,6 +2025,9 @@ impl Connection {
                 changed: Notify::new(),
             }),
             ordered: SeamMutex::default(),
+            binary_mode: AtomicBool::new(false),
+            settled_invoke: AtomicBool::new(false),
+            events_batch: AtomicBool::new(false),
         }));
         // Greet before reading (#239). A side that finds the far end's
         // greeting incompatible closes the channel; had it not greeted yet,
@@ -1933,30 +2074,62 @@ impl Connection {
                     // parsing as a message that arrived whole.
                     let mut reassembled = false;
                     loop {
-                        if deeper_than(&message, MAX_FRAME_DEPTH) {
-                            peer.too_deep(&message)?;
-                            break;
-                        }
-                        let value = parse_json(&message)?;
-                        let Some(chunk) = Chunk::of(&value)? else {
-                            let parsed = frame_from(&message, &value)?;
-                            if peer.reject_unknown_fields(&parsed.frame, &parsed.ignored)? {
+                        if peer.is_binary() {
+                            match crate::session::wire_bin::decode_incoming(&message)? {
+                                crate::session::wire_bin::IncomingBin::Frame(frame) => {
+                                    peer.receive_bin(frame)?;
+                                    break;
+                                }
+                                crate::session::wire_bin::IncomingBin::Chunk(chunk) => {
+                                    if reassembled {
+                                        return Err(transport(
+                                            "chunk frame inside a chunked transfer",
+                                        ));
+                                    }
+                                    match peer.accept_raw_chunk(chunk)? {
+                                        Some(complete) => {
+                                            message = complete;
+                                            reassembled = true;
+                                        }
+                                        None => break,
+                                    }
+                                }
+                            }
+                        } else {
+                            if deeper_than(&message, MAX_FRAME_DEPTH) {
+                                peer.too_deep(&message)?;
                                 break;
                             }
-                            peer.receive(parsed.frame)?;
-                            break;
-                        };
-                        // A chunk is a wrapper around one frame's bytes, not
-                        // a frame that may itself be chunked.
-                        if reassembled {
-                            return Err(transport("chunk frame inside a chunked transfer"));
-                        }
-                        match peer.accept_chunk(chunk)? {
-                            Some(complete) => {
-                                message = complete;
-                                reassembled = true;
+                            match crate::session::wire_json::parse_incoming(
+                                &message,
+                                peer.settled_invoke(),
+                            )? {
+                                crate::session::wire_json::IncomingFrame::Frame(parsed) => {
+                                    if peer.reject_unknown_fields(&parsed.frame, &parsed.ignored)? {
+                                        break;
+                                    }
+                                    let was_binary = peer.is_binary();
+                                    peer.receive(parsed.frame)?;
+                                    if !was_binary && peer.is_binary() {
+                                        receiver.enable_binary_framing();
+                                    }
+                                    break;
+                                }
+                                crate::session::wire_json::IncomingFrame::Chunk(chunk) => {
+                                    if reassembled {
+                                        return Err(transport(
+                                            "chunk frame inside a chunked transfer",
+                                        ));
+                                    }
+                                    match peer.accept_chunk(chunk)? {
+                                        Some(complete) => {
+                                            message = complete;
+                                            reassembled = true;
+                                        }
+                                        None => break,
+                                    }
+                                }
                             }
-                            None => break,
                         }
                     }
                 })();
@@ -2237,13 +2410,15 @@ impl Connection {
         args: Value,
     ) -> Result<impl Future<Output = Reply> + Send + 'static, Error> {
         let (sender, receiver) = oneshot::channel();
+        let settled = self.settled_invoke();
         let id = forwarded(self, || {
-            self.send(
+            self.send_with(
                 Operation::Invoke(target.into(), method.into(), args),
                 Waiting::Async {
                     sender,
                     awaited: current_awaited(),
                 },
+                settled,
             )
         })?;
         let guard = CancelOnDrop {
@@ -2281,7 +2456,7 @@ impl Connection {
         result
     }
     fn write_locked(&self, queued: &mut Queued, frame: Frame) -> Result<(), Error> {
-        let bytes = serde_json::to_vec(&frame).map_err(transport)?;
+        let bytes = self.encode_control_frame(&frame)?;
         self.write_bytes_locked(queued, bytes)
     }
     /// Queue `bytes` for the far end, under the queue's lock: frames go out
@@ -2312,11 +2487,20 @@ impl Connection {
             )));
         }
         let n = self.0.transfers.fetch_add(1, Ordering::Relaxed) + 1;
-        Ok(Outgoing::Chunked {
-            bytes,
-            transfer: format!("{}{n}", self.0.local_prefix),
-            limit,
-        })
+        let transfer = format!("{}{n}", self.0.local_prefix);
+        if self.is_binary() {
+            Ok(Outgoing::BinaryChunked {
+                bytes,
+                transfer,
+                limit,
+            })
+        } else {
+            Ok(Outgoing::Chunked {
+                bytes,
+                transfer,
+                limit,
+            })
+        }
     }
     /// Whether this side and the far end declared `chunked`, and the
     /// channel's limit leaves room for a chunk frame (#1361).
@@ -2343,7 +2527,15 @@ impl Connection {
             None => Some(cap),
         }
     }
-    fn send(&self, call: Operation, mut waiting: Waiting) -> Result<String, Error> {
+    fn send(&self, call: Operation, waiting: Waiting) -> Result<String, Error> {
+        self.send_with(call, waiting, false)
+    }
+    fn send_with(
+        &self,
+        call: Operation,
+        mut waiting: Waiting,
+        settled: bool,
+    ) -> Result<String, Error> {
         let mut queued = self.0.outbound.queued.lock().unwrap();
         if !matches!(*self.0.ready.borrow(), Some(Ok(()))) {
             return Err(Error::Transport("protocol handshake incomplete".into()));
@@ -2400,63 +2592,15 @@ impl Connection {
         // What cannot be sent (a value the far end does not take, a message
         // over the channel's limit) fails only this call, here (#675).
         let described = || call.describe();
-        let (frame, grants) = match &call {
-            Operation::Invoke(target, method, args) => {
-                let (args, grants) = self.encode_args(args, &described)?;
-                let frame = Frame::Invoke {
-                    id: id.clone(),
-                    path,
-                    target: target.clone(),
-                    method: method.clone(),
-                    args,
-                    sync: synchronous,
-                    awaited,
-                };
-                (frame, grants)
-            }
-            Operation::Call(reference, method, args) => {
-                let (args, grants) = self.encode_args(args, &described)?;
-                let frame = Frame::Call {
-                    id: id.clone(),
-                    path,
-                    reference: *reference,
-                    method: method.clone(),
-                    args,
-                    sync: synchronous,
-                    awaited,
-                };
-                (frame, grants)
-            }
-            Operation::Get(reference, property) => (
-                Frame::Get {
-                    id: id.clone(),
-                    path,
-                    reference: *reference,
-                    property: property.clone(),
-                    sync: synchronous,
-                    awaited,
-                },
-                Vec::new(),
-            ),
-            Operation::Await(reference, _) => (
-                Frame::Await {
-                    id: id.clone(),
-                    path,
-                    reference: *reference,
-                    sync: synchronous,
-                    awaited,
-                },
-                Vec::new(),
-            ),
-        };
-        let bytes = match self.serialized(&frame, self.send_limit(), &described) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.ungrant(grants);
-                return Err(error);
-            }
-        };
-        drop(frame);
+        let (bytes, grants) = self.encode_operation_bytes(
+            &call,
+            &id,
+            &path,
+            synchronous,
+            awaited,
+            settled && !synchronous,
+            &described,
+        )?;
         let mut blocked = Vec::new();
         {
             let mut calls = self.0.calls.lock().unwrap();
@@ -2494,6 +2638,7 @@ impl Connection {
         let result = self.write_bytes_locked(&mut queued, bytes);
         drop(queued);
         if let Err(error) = result {
+            self.ungrant(grants);
             self.close(error.clone());
             return Err(error);
         }
@@ -2531,6 +2676,26 @@ impl Connection {
     }
     async fn request_async(&self, call: Operation) -> Reply {
         self.request_async_awaited(call, true).await
+    }
+    async fn request_async_settled(&self, call: Operation) -> Reply {
+        let (sender, receiver) = oneshot::channel();
+        let settled = self.settled_invoke();
+        let id = self.send_with(
+            call,
+            Waiting::Async {
+                sender,
+                awaited: true,
+            },
+            settled,
+        )?;
+        let mut guard = CancelOnDrop {
+            peer: Arc::downgrade(&self.0),
+            id,
+            done: false,
+        };
+        let result = receiver.await.map_err(transport);
+        guard.done = true;
+        result?
     }
     /// [`Connection::request_async`], with what the call says of its
     /// result (`awaited`, SESS-83): a forward made on behalf of a caller
@@ -2589,11 +2754,13 @@ impl Connection {
     }
     /// Encode `value`, nested at most `levels` deep: [`MAX_DEPTH`] for a
     /// result, one more for an argument list (the list is not a level).
+    #[cfg(test)]
     fn encode(&self, value: &Value, levels: usize) -> Result<WireValue, Error> {
         self.encode_granting(value, levels).map(|(wire, _)| wire)
     }
     /// [`Connection::encode`], with the references it granted: given back
     /// on failure, and by the caller if the value is not sent after all.
+    #[cfg(test)]
     fn encode_granting(
         &self,
         value: &Value,
@@ -2626,6 +2793,7 @@ impl Connection {
             }
         }
     }
+    #[cfg(test)]
     fn encode_inner(
         &self,
         value: &Value,
@@ -2647,7 +2815,7 @@ impl Connection {
             Value::DateTime(value) => WireValue::DateTime(value.to_string()),
             Value::Date(value) => WireValue::Date(value.to_string()),
             Value::Time(value) => WireValue::Time(value.to_string()),
-            Value::Bytes(value) => WireValue::Bytes(base64_encode(value)),
+            Value::Bytes(value) => WireValue::Bytes(crate::session::values::base64_encode(value)),
             Value::BigInt(value) => WireValue::BigInt(value.to_string()),
             Value::Decimal(value) => WireValue::Decimal(value.to_string()),
             Value::Uuid(value) => WireValue::Uuid(value.to_string()),
@@ -2742,6 +2910,7 @@ impl Connection {
     /// JSON data as sent: an integer beyond ±(2^53−1) crosses as a bigint
     /// (design V6), and the arrays and objects holding one as lists and
     /// records.
+    #[cfg(test)]
     fn encode_data(&self, value: &Json) -> Result<WireValue, Error> {
         if !holds_beyond_safe(value) {
             return Ok(WireValue::Data(value.clone()));
@@ -3020,6 +3189,20 @@ impl Connection {
             implementation,
             capabilities,
         });
+        if self.declares(SETTLED_INVOKE) && self.supports(SETTLED_INVOKE) {
+            self.0.settled_invoke.store(true, Ordering::Release);
+        }
+        if self.declares(EVENTS_BATCH) && self.supports(EVENTS_BATCH) {
+            self.0.events_batch.store(true, Ordering::Release);
+        }
+        if self.declares(BINARY_V1) && self.supports(BINARY_V1) {
+            self.0.binary_mode.store(true, Ordering::Release);
+            let mut queued = self.0.outbound.queued.lock().unwrap();
+            let _ = self
+                .0
+                .outbound
+                .push(&mut queued, Outgoing::EnableBinaryFraming);
+        }
         self.record_profile();
         Ok(())
     }
@@ -3218,7 +3401,7 @@ impl Connection {
         if !matches!(*self.0.ready.borrow(), Some(Ok(()))) {
             return Err(transport("request before protocol handshake"));
         }
-        let (id, mut path, call, sync, awaited) = match frame {
+        let (id, path, call, sync, awaited, settled) = match frame {
             Frame::Return { id, value } => {
                 // Decode first: a discarded late reply still releases the
                 // references it granted when its values drop. A value this
@@ -3338,6 +3521,7 @@ impl Connection {
                 args,
                 sync,
                 awaited,
+                settled,
             } => {
                 let Some(args) = self.decode_args(&id, args)? else {
                     return Ok(());
@@ -3348,6 +3532,7 @@ impl Connection {
                     Accepted::Invoke(target, method, args),
                     sync,
                     awaited,
+                    settled,
                 )
             }
             // Rust exports objects only as relays of other sessions' objects.
@@ -3359,6 +3544,7 @@ impl Connection {
                 args,
                 sync,
                 awaited,
+                settled,
             } => {
                 let object = self.export_object(reference)?;
                 let Some(args) = self.decode_args(&id, args)? else {
@@ -3370,6 +3556,7 @@ impl Connection {
                     Accepted::Method(object, method, args),
                     sync,
                     awaited,
+                    settled,
                 )
             }
             Frame::Get {
@@ -3385,6 +3572,7 @@ impl Connection {
                 Accepted::Get(self.export_object(reference)?, property),
                 sync,
                 awaited,
+                false,
             ),
             Frame::Call {
                 id,
@@ -3394,12 +3582,20 @@ impl Connection {
                 args,
                 sync,
                 awaited,
+                settled,
             } => {
                 let object = self.export(reference)?;
                 let Some(args) = self.decode_args(&id, args)? else {
                     return Ok(());
                 };
-                (id, path, Accepted::Call(object, args), sync, awaited)
+                (
+                    id,
+                    path,
+                    Accepted::Call(object, args),
+                    sync,
+                    awaited,
+                    settled,
+                )
             }
             Frame::Await {
                 id,
@@ -3413,9 +3609,21 @@ impl Connection {
                 Accepted::Await(self.export(reference)?),
                 sync,
                 awaited,
+                false,
             ),
             Frame::Hello { .. } => unreachable!(),
         };
+        self.admit_incoming(id, path, call, sync, awaited, settled)
+    }
+    pub(super) fn admit_incoming(
+        &self,
+        id: String,
+        mut path: Vec<String>,
+        call: Accepted,
+        sync: bool,
+        awaited: bool,
+        settled: bool,
+    ) -> Result<(), Error> {
         if !id.starts_with(self.remote_prefix()) || path.contains(&id) {
             return Err(transport("invalid invocation identity/path"));
         }
@@ -3436,6 +3644,7 @@ impl Connection {
             path,
             call,
             awaited,
+            settled,
             _flight: flight,
         };
         let handle = match &incoming.call {
@@ -3587,6 +3796,7 @@ impl Connection {
             path,
             call,
             awaited,
+            settled,
             _flight,
         } = incoming;
         let _path = PathGuard::enter(path.clone());
@@ -3667,6 +3877,23 @@ impl Connection {
                 let previous = CALLER.with(|caller| caller.replace(Some(self.clone())));
                 let result = crate::session::with_caller_row(None, || object.call(args));
                 CALLER.with(|caller| caller.replace(previous));
+                if settled {
+                    if let Ok(Value::Reference(Reference(ReferenceInner::Local(future_obj)))) =
+                        &result
+                    {
+                        if future_obj.kind() == Kind::Future {
+                            self.settle_inline(
+                                id,
+                                path,
+                                future_obj.clone(),
+                                sync,
+                                _flight,
+                                Some("a function"),
+                            );
+                            return;
+                        }
+                    }
+                }
                 self.respond_to(id, result, Some("a function"));
                 drop(_flight);
             }
@@ -3696,22 +3923,99 @@ impl Connection {
                         let _ = state.call.set(call.clone());
                     }
                 }
-                if let (true, Ok(Value::Reference(reference))) = (emit, &result) {
-                    if reference.is_future() {
-                        let future = result.unwrap();
-                        let peer = self.clone();
-                        self.0.executor.spawn(async move {
-                            let settled = settle(future).await;
-                            peer.respond_to(id, settled, Some(&call));
-                            drop(_flight);
-                        });
-                        return;
+                if emit || settled {
+                    if let Ok(Value::Reference(Reference(ReferenceInner::Local(object)))) = &result
+                    {
+                        if object.kind() == Kind::Future {
+                            self.settle_inline(
+                                id,
+                                path,
+                                object.clone(),
+                                sync,
+                                _flight,
+                                Some(&call),
+                            );
+                            return;
+                        }
+                    }
+                    if matches!(&result, Ok(Value::Reference(r)) if r.is_future()) {
+                        if let Ok(future) = result {
+                            let peer = self.clone();
+                            self.0.executor.spawn(async move {
+                                let settled = settle(future).await;
+                                peer.respond_to(id, settled, Some(&call));
+                                drop(_flight);
+                            });
+                            return;
+                        }
                     }
                 }
                 self.respond_to(id, result, Some(&call));
                 drop(_flight);
             }
         }
+    }
+    /// Settle a local `Future` returned by a `settled: true` (or `emit`) call
+    /// directly on `id`, skipping `Future` export, `Await`, and `Release`.
+    fn settle_inline(
+        &self,
+        id: String,
+        path: Vec<String>,
+        object: Arc<Object>,
+        sync: bool,
+        _flight: Option<Flight>,
+        call_desc: Option<&str>,
+    ) {
+        if sync && object.executor.blocked_here() {
+            let result = {
+                let _caller = CallerGuard::enter(self.clone());
+                object.ready_on_blocked_executor()
+            };
+            self.respond_to(id, result, call_desc);
+            drop(_flight);
+            return;
+        }
+        // Fast path: eagerly poll once on the current task; immediately-ready
+        // futures avoid spawning an extra Tokio task.
+        if let Some(reply) = object.try_poll_ready(&path, Some(self.clone())) {
+            self.respond_to(id, reply, call_desc);
+            drop(_flight);
+            return;
+        }
+        let (cancel, cancelled) = oneshot::channel();
+        {
+            let mut calls = self.0.calls.lock().unwrap();
+            if calls.closed.is_some() {
+                return;
+            }
+            if calls.suppressed.remove(&id) {
+                calls.running.remove(&id);
+                drop(calls);
+                waits::dropped(&self.0.tag, &id);
+                drop(_flight);
+                return;
+            }
+            calls.awaiting.insert(
+                id.clone(),
+                Awaiting {
+                    object: object.clone(),
+                    path: path.clone(),
+                    _cancel: cancel,
+                },
+            );
+        }
+        let peer = self.clone();
+        object
+            .executor
+            .handle
+            .clone()
+            .spawn(ASYNC_PATH.scope(path.clone(), async move {
+                tokio::select! {
+                    result = object.wait(false, path, Some(peer.clone())) => peer.finish_await(id, result),
+                    _ = cancelled => {},
+                }
+                drop(_flight);
+            }));
     }
     fn finish_await(&self, id: String, result: Reply) {
         let awaiting = self.0.calls.lock().unwrap().awaiting.remove(&id);
@@ -3754,66 +4058,13 @@ impl Connection {
                 waits::dropped(&self.0.tag, &id);
                 return;
             }
-            let (frame, mut grants) = match &result {
-                Ok(value) => match self.encode_granting(value, MAX_DEPTH) {
-                    Ok((value, grants)) => (
-                        Frame::Return {
-                            id: id.clone(),
-                            value,
-                        },
-                        grants,
-                    ),
-                    Err(error) => (
-                        Frame::Throw {
-                            id: id.clone(),
-                            error: crossing::of_result(error, call).into(),
-                        },
-                        Vec::new(),
-                    ),
-                },
-                Err(error) => (
-                    Frame::Throw {
-                        id: id.clone(),
-                        error: error.clone().into(),
-                    },
-                    Vec::new(),
-                ),
-            };
-            let what = match (&frame, &result) {
-                (Frame::Return { .. }, _) => "the result".to_owned(),
-                (_, Err(Error::Remote { name, .. })) => format!("the error {name}"),
-                _ => "the error".to_owned(),
-            };
-            let described = || match call {
-                Some(call) => format!("{call}: {what} cannot be sent"),
-                None => format!("{what} cannot be sent"),
-            };
-            let bytes = match self.serialized(&frame, self.send_limit(), &described) {
-                Ok(bytes) => Ok(bytes),
-                Err(error) => {
-                    self.ungrant(std::mem::take(&mut grants));
-                    serde_json::to_vec(&Frame::Throw {
-                        id: id.clone(),
-                        error: error.into(),
-                    })
-                    .map_err(transport)
-                }
-            };
-            match bytes {
-                Ok(bytes) => match self.write_bytes_locked(&mut queued, bytes) {
+            match self.encode_reply_bytes(&id, &result, call) {
+                Ok((bytes, grants)) => match self.write_bytes_locked(&mut queued, bytes) {
                     Ok(()) => {
-                        // Recorded now, under the queue's lock: a session
-                        // that ends next (which records `ended` under the
-                        // same lock) ends after this answer in the model
-                        // too, and an answer dropped above was not recorded
-                        // (#1460).
                         waits::answered(&self.0.tag, &id);
                         Ok(())
                     }
                     Err(error) => {
-                        // Nothing went out, and the session may have ended
-                        // while the answer was encoded: give back what it
-                        // granted, or it stays exported for good (#1216).
                         self.ungrant(grants);
                         Err(error)
                     }
@@ -3921,31 +4172,7 @@ pub(crate) fn decode_text(value: WireValue) -> Result<Reply, WireValue> {
 }
 
 pub(crate) fn deeper_than(text: &[u8], limit: usize) -> bool {
-    let (mut depth, mut string, mut escaped) = (0usize, false, false);
-    for &byte in text {
-        if string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                string = false;
-            }
-            continue;
-        }
-        match byte {
-            b'"' => string = true,
-            b'[' | b'{' => {
-                depth += 1;
-                if depth > limit {
-                    return true;
-                }
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    false
+    crate::session::wire_json::deeper_than_fast(text, limit)
 }
 
 /// The wire name of a frame, for an error that names what the far end sent.
@@ -3999,8 +4226,7 @@ pub(crate) struct ParsedFrame {
 /// the tests and by the fuzz targets (`src/fuzzing.rs`), not by a session.
 #[cfg(any(test, fuzzing))]
 pub(crate) fn parse_frame(text: &[u8]) -> Result<ParsedFrame, Error> {
-    let value = parse_json(text)?;
-    frame_from(text, &value)
+    crate::session::wire_json::parse_frame_fast(text)
 }
 
 /// The frame `text` holds as JSON, past serde_json's nesting limit of 128
@@ -4016,9 +4242,13 @@ pub(crate) fn parse_json(text: &[u8]) -> Result<Json, Error> {
 }
 
 /// The frame `text` holds, decoded from its parsed `value`.
-pub(crate) fn frame_from(text: &[u8], value: &Json) -> Result<ParsedFrame, Error> {
+pub(crate) fn frame_from(
+    text: &[u8],
+    value: &Json,
+    allow_settled: bool,
+) -> Result<ParsedFrame, Error> {
     use serde::Deserialize;
-    let ignored = unknown_fields(value);
+    let ignored = unknown_fields(value, allow_settled);
     let mut deserializer = serde_json::Deserializer::from_slice(text);
     deserializer.disable_recursion_limit();
     let frame = Frame::deserialize(&mut deserializer).map_err(transport)?;
@@ -4028,7 +4258,7 @@ pub(crate) fn frame_from(text: &[u8], value: &Json) -> Result<ParsedFrame, Error
 
 /// The field paths a frame carries beyond the ones its `op` defines. `data`
 /// values and error graphs are arbitrary JSON and are not inspected.
-fn unknown_fields(value: &Json) -> Vec<String> {
+fn unknown_fields(value: &Json, allow_settled: bool) -> Vec<String> {
     let Some(object) = value.as_object() else {
         return Vec::new();
     };
@@ -4041,19 +4271,43 @@ fn unknown_fields(value: &Json) -> Vec<String> {
             "implementation",
             "capabilities",
         ],
-        "invoke" => &[
-            "op", "id", "path", "target", "method", "args", "sync", "awaited",
-        ],
-        "call" => &[
-            "op",
-            "id",
-            "path",
-            "reference",
-            "method",
-            "args",
-            "sync",
-            "awaited",
-        ],
+        "invoke" => {
+            if allow_settled {
+                &[
+                    "op", "id", "path", "target", "method", "args", "sync", "awaited", "settled",
+                ]
+            } else {
+                &[
+                    "op", "id", "path", "target", "method", "args", "sync", "awaited",
+                ]
+            }
+        }
+        "call" => {
+            if allow_settled {
+                &[
+                    "op",
+                    "id",
+                    "path",
+                    "reference",
+                    "method",
+                    "args",
+                    "sync",
+                    "awaited",
+                    "settled",
+                ]
+            } else {
+                &[
+                    "op",
+                    "id",
+                    "path",
+                    "reference",
+                    "method",
+                    "args",
+                    "sync",
+                    "awaited",
+                ]
+            }
+        }
         "get" => &[
             "op",
             "id",
@@ -4116,6 +4370,10 @@ fn unknown_object_fields(value: &Json, allowed: &[&str], path: &str, out: &mut V
             out.push(format!("{path}.{key}"));
         }
     }
+}
+
+pub(crate) fn collect_unknown_value_fields(value: &Json, path: &str, out: &mut Vec<String>) {
+    unknown_value_fields(value, path, out);
 }
 
 /// A `WireValue`: `{type, value}`, with further fields only in a reference.
@@ -4189,6 +4447,7 @@ fn ended(error: ChannelError) -> Error {
     }
 }
 
+mod codec;
 pub(crate) mod crossing;
 mod relay;
 pub(crate) mod waits;

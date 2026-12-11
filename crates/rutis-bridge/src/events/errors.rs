@@ -36,6 +36,77 @@ pub(crate) fn to_cordis(error: Error) -> RutisError {
     RutisError::from(error)
 }
 
+/// Unpack a batched `parallel` `AggregateError` returned by `events.call_batch`
+/// into `ErrorKind::ListenersFailed` so `run_parallel` counts and preserves
+/// every individual child failure in registration order.
+pub(crate) fn unpack_parallel_batch(event_name: &str, error: Error) -> RutisError {
+    if let Error::Remote {
+        ref name,
+        graph: Some(ref graph),
+        ..
+    } = error
+    {
+        if name == "AggregateError" {
+            if let Some(children) = unpack_aggregate_children(graph) {
+                if !children.is_empty() {
+                    let errors = children
+                        .into_iter()
+                        .map(|child| Arc::new(to_cordis(child).into_kind()))
+                        .collect();
+                    return RutisError::from(ErrorKind::ListenersFailed {
+                        name: event_name.to_owned(),
+                        errors,
+                    });
+                }
+            }
+        }
+    }
+    to_cordis(error)
+}
+
+fn unpack_aggregate_children(graph: &Json) -> Option<Vec<Error>> {
+    let nodes = graph.get("nodes")?.as_array()?;
+    let root_idx = graph.get("root")?.get("value")?.as_u64()? as usize;
+    let root = nodes.get(root_idx)?;
+    let children = root.get("errors")?.as_array()?;
+    let mut out = Vec::with_capacity(children.len());
+    for child in children {
+        if child.get("type").and_then(Json::as_str) == Some("reference") {
+            let idx = child.get("value").and_then(Json::as_u64)? as usize;
+            let node = nodes.get(idx)?;
+            let name = node
+                .get("name")
+                .and_then(Json::as_str)
+                .unwrap_or("Error")
+                .to_owned();
+            let message = node
+                .get("message")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_owned();
+            out.push(Error::Remote {
+                name,
+                message,
+                graph: Some(json!({ "root": child, "nodes": nodes })),
+            });
+        } else {
+            let message = child
+                .get("value")
+                .map(|v| match v {
+                    Json::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            out.push(Error::Remote {
+                name: "ThrownValue".into(),
+                message,
+                graph: Some(json!({ "root": child, "nodes": nodes })),
+            });
+        }
+    }
+    Some(out)
+}
+
 /// The session error a far end gets for `error`: an error that came over a
 /// session as it came, the kernel's event errors under their names
 /// (`AggregateError` with its children in registration order).

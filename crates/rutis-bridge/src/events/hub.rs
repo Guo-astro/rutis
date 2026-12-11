@@ -1216,6 +1216,32 @@ impl WireEntry {
         Ok(Value::List(vec![Value::Record(fields)]))
     }
 
+    fn request_batch(&self, ids: &[&str], call: Invocation<'_>) -> Result<Value, RutisError> {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "listeners".into(),
+            Value::Data(Json::Array(
+                ids.iter()
+                    .map(|id| Json::String((*id).to_owned()))
+                    .collect(),
+            )),
+        );
+        fields.insert(
+            "dispatch".into(),
+            Value::Data(json!(format!("d{}", call.dispatch))),
+        );
+        fields.insert("own".into(), Value::Data(json!(call.own)));
+        fields.insert("name".into(), Value::Data(json!(call.name)));
+        fields.insert("mode".into(), Value::Data(json!(call.mode.as_str())));
+        let args = to_wire(call.event).map_err(to_cordis)?;
+        fields.insert("args".into(), Value::List(args));
+        if call.sync {
+            fields.insert("sync".into(), Value::Data(json!(true)));
+        }
+        fields.insert("signal".into(), Value::Signal);
+        Ok(Value::List(vec![Value::Record(fields)]))
+    }
+
     /// The dispatch came from this entry's own session.
     fn own(&self, origin: Option<u64>) -> bool {
         origin == Some(self.origin)
@@ -1283,6 +1309,105 @@ impl RemoteListener for WireEntry {
 
     fn id(&self) -> Option<&str> {
         Some(&self.id)
+    }
+
+    fn batch_key(&self) -> Option<u64> {
+        let connection = self.connection.upgrade()?;
+        connection.supports_events_batch().then_some(self.origin)
+    }
+
+    fn call_batch<'a>(
+        &'a self,
+        ids: &'a [&'a str],
+        call: RemoteCall<'a>,
+    ) -> Option<BoxFuture<'a, Result<Option<rutis::internal::events::Value>, RutisError>>> {
+        let connection = match self.connection() {
+            Ok(c) if c.supports_events_batch() => c,
+            _ => return None,
+        };
+        let mode = call.mode();
+        let own = self.own(call.origin());
+        let source = caller_of(&connection);
+        let build = || {
+            self.request_batch(
+                ids,
+                Invocation {
+                    name: call.name(),
+                    mode,
+                    dispatch: call.dispatch(),
+                    own,
+                    event: call.event(),
+                    next: None,
+                    sync: false,
+                },
+            )
+        };
+        let request = match &source {
+            Some(source) => connection.forward(source, build),
+            None => build(),
+        };
+        let send = || {
+            request.and_then(|request| {
+                connection
+                    .invoke_settled("", "events.call_batch", request)
+                    .map_err(to_cordis)
+            })
+        };
+        let started = match &source {
+            Some(source) => connection.forward(source, send),
+            None => send(),
+        };
+        let event_name = call.name().to_owned();
+        let unloading = self.owner.cancelled();
+        let run = async move {
+            let answer = async move {
+                let value = started?.await.map_err(|err| match mode {
+                    Mode::Parallel => super::errors::unpack_parallel_batch(&event_name, err),
+                    _ => to_cordis(err),
+                })?;
+                Ok(result_from_wire(value, mode))
+            };
+            tokio::select! {
+                biased;
+                out = answer => out,
+                () = unloading => Err(to_cordis(Error::Transport("the connection closed".into()))),
+            }
+        };
+        Some(match source {
+            Some(source) => Box::pin(connection.forward_async(&source, run)),
+            None => Box::pin(run),
+        })
+    }
+
+    fn call_batch_sync(
+        &self,
+        ids: &[&str],
+        call: RemoteSyncCall<'_>,
+    ) -> Option<Result<Option<rutis::internal::events::Value>, RutisError>> {
+        let connection = match self.connection() {
+            Ok(c) if c.supports_events_batch() => c,
+            _ => return None,
+        };
+        let mode = call.mode();
+        let own = self.own(call.origin());
+        let reply = forwarded(&connection, || {
+            let request = self.request_batch(
+                ids,
+                Invocation {
+                    name: call.name(),
+                    mode,
+                    dispatch: call.dispatch(),
+                    own,
+                    event: call.event(),
+                    next: None,
+                    sync: false,
+                },
+            )?;
+            connection
+                .invoke("", "events.call_batch", request)
+                .map_err(to_cordis)
+        });
+        Some(reply.map(|value| result_from_wire(value, mode)))
     }
 
     fn call<'a>(

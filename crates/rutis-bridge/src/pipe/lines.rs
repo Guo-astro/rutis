@@ -54,8 +54,16 @@ pub(crate) fn limited(
         max_message,
     };
     Channel {
-        sender: Box::new(LineSender(write, end.clone())),
-        receiver: Box::new(LineReceiver(Some(BufReader::new(read)), end)),
+        sender: Box::new(LineSender {
+            writer: write,
+            end: end.clone(),
+            binary: false,
+        }),
+        receiver: Box::new(LineReceiver {
+            reader: Some(BufReader::with_capacity(64 * 1024, read)),
+            end,
+            binary: false,
+        }),
         closer,
     }
 }
@@ -164,33 +172,95 @@ impl End {
 /// The channel has no half-close: once its receiver saw the end, sending
 /// fails too. A stream does not say so by itself everywhere: on macOS a
 /// socket whose far end shut it down still takes writes, and drops them.
-struct LineSender<W>(Arc<Writer<W>>, End);
+struct LineSender<W> {
+    writer: Arc<Writer<W>>,
+    end: End,
+    binary: bool,
+}
 
 impl<W: Write + Send> Sender for LineSender<W> {
     fn send(&mut self, message: &[u8]) -> Result<(), ChannelError> {
-        if self.1.ended.load(Ordering::SeqCst) {
+        if self.end.ended.load(Ordering::SeqCst) {
             return Err(closed("the channel ended"));
         }
-        if message.len() > self.1.max_message {
-            return Err(self.1.too_big(format!(
+        if message.len() > self.end.max_message {
+            return Err(self.end.too_big(format!(
                 "message of {} bytes exceeds the limit of {}",
                 message.len(),
-                self.1.max_message
+                self.end.max_message
             )));
         }
-        if message.contains(&b'\n') {
+        if !self.binary && message.contains(&b'\n') {
             return Err(closed("message contains a raw newline"));
         }
         // Taken only now: refusing a message over the limit closes the
         // channel, which takes the stream.
-        let sent = write_line(&self.0, message);
-        self.0.released_meanwhile();
+        let sent = if self.binary {
+            write_framed(&self.writer, message)
+        } else {
+            write_line(&self.writer, message)
+        };
+        self.writer.released_meanwhile();
+        sent
+    }
+
+    fn send_batch(&mut self, messages: &[&[u8]]) -> Result<(), ChannelError> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        if messages.len() == 1 {
+            return self.send(messages[0]);
+        }
+        if self.end.ended.load(Ordering::SeqCst) {
+            return Err(closed("the channel ended"));
+        }
+        for &message in messages {
+            if message.len() > self.end.max_message {
+                return Err(self.end.too_big(format!(
+                    "message of {} bytes exceeds the limit of {}",
+                    message.len(),
+                    self.end.max_message
+                )));
+            }
+            if !self.binary && message.contains(&b'\n') {
+                return Err(closed("message contains a raw newline"));
+            }
+        }
+        let sent = if self.binary {
+            write_framed_batch(&self.writer, messages)
+        } else {
+            write_lines_batch(&self.writer, messages)
+        };
+        self.writer.released_meanwhile();
         sent
     }
 
     fn max_message(&self) -> Option<usize> {
-        Some(self.1.max_message)
+        Some(self.end.max_message)
     }
+
+    fn supports_binary_framing(&self) -> bool {
+        true
+    }
+
+    fn enable_binary_framing(&mut self) {
+        self.binary = true;
+    }
+}
+
+fn write_all_slices<W: Write>(
+    stream: &mut W,
+    mut parts: &mut [IoSlice<'_>],
+) -> Result<(), ChannelError> {
+    while !parts.is_empty() {
+        match stream.write_vectored(parts) {
+            Ok(0) => return Err(closed("stream closed while sending")),
+            Ok(written) => IoSlice::advance_slices(&mut parts, written),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(closed(error)),
+        }
+    }
+    Ok(())
 }
 
 /// `message` and its newline, on the writer's handle while it has one.
@@ -202,30 +272,86 @@ fn write_line<W: Write>(writer: &Writer<W>, message: &[u8]) -> Result<(), Channe
     else {
         return Err(closed("the channel ended"));
     };
-    // The message and its newline in one write where the stream takes
-    // both, without copying the message.
     let mut parts = [IoSlice::new(message), IoSlice::new(b"\n")];
-    let mut parts = &mut parts[..];
-    while !parts.is_empty() {
-        match stream.write_vectored(parts) {
-            Ok(0) => return Err(closed("stream closed while sending")),
-            Ok(written) => IoSlice::advance_slices(&mut parts, written),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(closed(error)),
+    write_all_slices(stream, &mut parts)?;
+    stream.flush().map_err(closed)
+}
+
+/// Coalesce up to 32 newline-framed messages per `write_vectored` + single `flush`.
+fn write_lines_batch<W: Write>(writer: &Writer<W>, messages: &[&[u8]]) -> Result<(), ChannelError> {
+    let mut write = writer.stream.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(stream) = write
+        .as_mut()
+        .filter(|_| !writer.released.load(Ordering::SeqCst))
+    else {
+        return Err(closed("the channel ended"));
+    };
+    for chunk in messages.chunks(32) {
+        let mut slices = [IoSlice::new(&[]); 64];
+        for (i, msg) in chunk.iter().enumerate() {
+            slices[2 * i] = IoSlice::new(msg);
+            slices[2 * i + 1] = IoSlice::new(b"\n");
         }
+        write_all_slices(stream, &mut slices[..chunk.len() * 2])?;
+    }
+    stream.flush().map_err(closed)
+}
+
+/// Write a single 4-byte little-endian length-prefixed binary message.
+fn write_framed<W: Write>(writer: &Writer<W>, message: &[u8]) -> Result<(), ChannelError> {
+    let mut write = writer.stream.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(stream) = write
+        .as_mut()
+        .filter(|_| !writer.released.load(Ordering::SeqCst))
+    else {
+        return Err(closed("the channel ended"));
+    };
+    let len = (message.len() as u32).to_le_bytes();
+    let mut parts = [IoSlice::new(&len), IoSlice::new(message)];
+    write_all_slices(stream, &mut parts)?;
+    stream.flush().map_err(closed)
+}
+
+/// Coalesce up to 32 length-prefixed binary messages per `write_vectored` + single `flush`.
+fn write_framed_batch<W: Write>(
+    writer: &Writer<W>,
+    messages: &[&[u8]],
+) -> Result<(), ChannelError> {
+    let mut write = writer.stream.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(stream) = write
+        .as_mut()
+        .filter(|_| !writer.released.load(Ordering::SeqCst))
+    else {
+        return Err(closed("the channel ended"));
+    };
+    for chunk in messages.chunks(32) {
+        let mut headers = [[0u8; 4]; 32];
+        let mut slices = [IoSlice::new(&[]); 64];
+        for (i, msg) in chunk.iter().enumerate() {
+            headers[i] = (msg.len() as u32).to_le_bytes();
+        }
+        for (i, msg) in chunk.iter().enumerate() {
+            slices[2 * i] = IoSlice::new(&headers[i]);
+            slices[2 * i + 1] = IoSlice::new(msg);
+        }
+        write_all_slices(stream, &mut slices[..chunk.len() * 2])?;
     }
     stream.flush().map_err(closed)
 }
 
 /// The stream, until the receiver saw its end.
-struct LineReceiver<R>(Option<BufReader<R>>, End);
+struct LineReceiver<R> {
+    reader: Option<BufReader<R>>,
+    end: End,
+    binary: bool,
+}
 
 impl<R: Read + Send> LineReceiver<R> {
     /// The next line, failing as soon as it outgrows the limit: never more
     /// than the limit and one buffer is read ahead of a newline.
     fn line(&mut self) -> Result<Option<Vec<u8>>, ChannelError> {
-        let max = self.1.max_message;
-        let Some(stream) = self.0.as_mut() else {
+        let max = self.end.max_message;
+        let Some(stream) = self.reader.as_mut() else {
             return Ok(None);
         };
         let mut line = Vec::new();
@@ -245,8 +371,14 @@ impl<R: Read + Send> LineReceiver<R> {
             let part = &available[..newline.unwrap_or(available.len())];
             if line.len() + part.len() > max {
                 return Err(self
-                    .1
+                    .end
                     .too_big(format!("received a message over the limit of {max} bytes")));
+            }
+            if line.is_empty() && newline.is_some() {
+                let owned = part.to_vec();
+                let used = part.len() + 1;
+                stream.consume(used);
+                return Ok(Some(owned));
             }
             line.extend_from_slice(part);
             let used = part.len() + usize::from(newline.is_some());
@@ -256,17 +388,70 @@ impl<R: Read + Send> LineReceiver<R> {
             }
         }
     }
+
+    /// Read one 4-byte little-endian length-prefixed binary message.
+    fn framed(&mut self) -> Result<Option<Vec<u8>>, ChannelError> {
+        let max = self.end.max_message;
+        let Some(stream) = self.reader.as_mut() else {
+            return Ok(None);
+        };
+        let mut header = [0u8; 4];
+        let mut read = 0usize;
+        while read < 4 {
+            match stream.read(&mut header[read..]) {
+                Ok(0) => {
+                    return if read == 0 {
+                        Ok(None)
+                    } else {
+                        Err(closed("stream ended inside a message"))
+                    };
+                }
+                Ok(n) => read += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(closed(error)),
+            }
+        }
+        let len = u32::from_le_bytes(header) as usize;
+        if len > max {
+            return Err(self
+                .end
+                .too_big(format!("received a message over the limit of {max} bytes")));
+        }
+        let mut buf = vec![0u8; len];
+        let mut filled = 0usize;
+        while filled < len {
+            match stream.read(&mut buf[filled..]) {
+                Ok(0) => return Err(closed("stream ended inside a message")),
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(closed(error)),
+            }
+        }
+        Ok(Some(buf))
+    }
 }
 
 impl<R: Read + Send> Receiver for LineReceiver<R> {
     fn recv(&mut self) -> Result<Option<Vec<u8>>, ChannelError> {
-        let received = self.line();
+        let received = if self.binary {
+            self.framed()
+        } else {
+            self.line()
+        };
         if !matches!(received, Ok(Some(_))) {
-            self.1.ended.store(true, Ordering::SeqCst);
+            self.end.ended.store(true, Ordering::SeqCst);
             // All the stream had left to say ([`Releasing`]).
-            self.0 = None;
+            self.reader = None;
         }
         received
+    }
+
+    fn supports_binary_framing(&self) -> bool {
+        true
+    }
+
+    fn enable_binary_framing(&mut self) {
+        self.binary = true;
     }
 }
 
@@ -311,14 +496,15 @@ mod tests {
     #[test]
     fn appends_the_newline_and_refuses_raw_ones() {
         let stream = Arc::new(Writer::new(Vec::new()));
-        let mut sender = LineSender(
-            stream.clone(),
-            End {
+        let mut sender = LineSender {
+            writer: stream.clone(),
+            end: End {
                 ended: Arc::default(),
                 closer: Arc::new(Nothing),
                 max_message: MAX_MESSAGE,
             },
-        );
+            binary: false,
+        };
         let written = || stream.stream.lock().unwrap().clone().unwrap();
         sender.send(b"{}").unwrap();
         assert_eq!(written(), b"{}\n");

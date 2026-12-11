@@ -33,18 +33,48 @@ pub trait Sender: Send {
     /// Send one message; blocks under backpressure.
     fn send(&mut self, message: &[u8]) -> Result<(), ChannelError>;
 
+    /// Send a batch of ordered messages; transports that support vectored I/O
+    /// can flush the batch in fewer syscalls.
+    fn send_batch(&mut self, messages: &[&[u8]]) -> Result<(), ChannelError> {
+        for message in messages {
+            self.send(message)?;
+        }
+        Ok(())
+    }
+
     /// The largest message this sender takes, if it has a limit: a longer
     /// one ends the channel. A session checks what it would send against
     /// it first, so that a message over it fails only its own call (#675).
     fn max_message(&self) -> Option<usize> {
         None
     }
+
+    /// Whether this channel can switch from newline framing to length-prefixed
+    /// binary frames after the protocol handshake.
+    fn supports_binary_framing(&self) -> bool {
+        false
+    }
+
+    /// Switch the outbound stream to binary length-prefixed framing after the
+    /// NDJSON greeting line has been sent.
+    fn enable_binary_framing(&mut self) {}
 }
 
 pub trait Receiver: Send {
     /// Block until the next message; `Ok(None)` when the far end finished
     /// normally.
     fn recv(&mut self) -> Result<Option<Vec<u8>>, ChannelError>;
+
+    /// Whether this receiver can switch to binary length-prefixed framing after
+    /// the NDJSON greeting line. Custom wrappers default to `false` so wire
+    /// inspection receivers receive standard JSON frames.
+    fn supports_binary_framing(&self) -> bool {
+        false
+    }
+
+    /// Switch the inbound stream to binary length-prefixed framing immediately
+    /// after reading the NDJSON greeting line.
+    fn enable_binary_framing(&mut self) {}
 }
 
 pub trait Closer: Send + Sync {

@@ -757,22 +757,56 @@ impl fmt::Display for Uuid {
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+const BASE64_DECODE: [u8; 256] = {
+    let mut table = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 64 {
+        table[ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
+
+/// Append `bytes` encoded as RFC 4648 §4 padded base64 directly to `out`.
+pub(crate) fn base64_encode_into(bytes: &[u8], out: &mut Vec<u8>) {
+    out.reserve(bytes.len().div_ceil(3) * 4);
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for &[c0, c1, c2] in chunks {
+        let b0 = c0 as usize;
+        let b1 = c1 as usize;
+        let b2 = c2 as usize;
+        out.extend_from_slice(&[
+            ALPHABET[b0 >> 2],
+            ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)],
+            ALPHABET[((b1 & 0x0F) << 2) | (b2 >> 6)],
+            ALPHABET[b2 & 0x3F],
+        ]);
+    }
+    match remainder {
+        [b0] => {
+            let b0 = *b0 as usize;
+            out.extend_from_slice(&[ALPHABET[b0 >> 2], ALPHABET[(b0 & 0x03) << 4], b'=', b'=']);
+        }
+        [b0, b1] => {
+            let b0 = *b0 as usize;
+            let b1 = *b1 as usize;
+            out.extend_from_slice(&[
+                ALPHABET[b0 >> 2],
+                ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)],
+                ALPHABET[(b1 & 0x0F) << 2],
+                b'=',
+            ]);
+        }
+        _ => {}
+    }
+}
+
 /// `bytes` in base64 with padding.
 pub(crate) fn base64_encode(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let group = (u32::from(chunk[0]) << 16)
-            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*chunk.get(2).unwrap_or(&0));
-        for index in 0..4 {
-            if index <= chunk.len() {
-                text.push(ALPHABET[(group >> (18 - 6 * index) & 63) as usize] as char);
-            } else {
-                text.push('=');
-            }
-        }
-    }
-    text
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    base64_encode_into(bytes, &mut out);
+    // Every byte emitted comes from ASCII `ALPHABET` or `b'='`.
+    String::from_utf8(out).expect("base64 is ASCII")
 }
 
 /// The bytes of padded base64 text. Only the canonical text is taken:
@@ -785,35 +819,53 @@ pub(crate) fn base64_decode(text: &str) -> Result<Vec<u8>, Error> {
         ))
     };
     let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
     if !bytes.len().is_multiple_of(4) {
         return Err(refused());
     }
+    let last_offset = bytes.len() - 4;
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    let groups = bytes.len() / 4;
-    for (index, group) in bytes.chunks(4).enumerate() {
-        let padding = group.iter().rev().take_while(|&&byte| byte == b'=').count();
-        if padding > 2 || (padding > 0 && index + 1 != groups) {
+    let (groups, _) = bytes[..last_offset].as_chunks::<4>();
+    for group in groups {
+        let a = BASE64_DECODE[group[0] as usize];
+        let b = BASE64_DECODE[group[1] as usize];
+        let c = BASE64_DECODE[group[2] as usize];
+        let d = BASE64_DECODE[group[3] as usize];
+        if (a | b | c | d) & 0x80 != 0 {
             return Err(refused());
         }
-        let mut bits = 0u32;
-        for &byte in &group[..4 - padding] {
-            let sextet = match byte {
-                b'A'..=b'Z' => byte - b'A',
-                b'a'..=b'z' => byte - b'a' + 26,
-                b'0'..=b'9' => byte - b'0' + 52,
-                b'+' => 62,
-                b'/' => 63,
-                _ => return Err(refused()),
-            };
-            bits = bits << 6 | u32::from(sextet);
+        out.extend_from_slice(&[(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d]);
+    }
+    let last = &bytes[last_offset..];
+    let a = BASE64_DECODE[last[0] as usize];
+    let b = BASE64_DECODE[last[1] as usize];
+    if (a | b) & 0x80 != 0 {
+        return Err(refused());
+    }
+    match (last[2], last[3]) {
+        (b'=', b'=') => {
+            if (b & 0x0F) != 0 {
+                return Err(refused());
+            }
+            out.push((a << 2) | (b >> 4));
         }
-        bits <<= 6 * padding as u32;
-        let decoded = [(bits >> 16) as u8, (bits >> 8) as u8, bits as u8];
-        let kept = 3 - padding;
-        if decoded[kept..].iter().any(|&byte| byte != 0) {
-            return Err(refused());
+        (c_byte, b'=') => {
+            let c = BASE64_DECODE[c_byte as usize];
+            if c & 0x80 != 0 || (c & 0x03) != 0 {
+                return Err(refused());
+            }
+            out.extend_from_slice(&[(a << 2) | (b >> 4), (b << 4) | (c >> 2)]);
         }
-        out.extend_from_slice(&decoded[..kept]);
+        (c_byte, d_byte) => {
+            let c = BASE64_DECODE[c_byte as usize];
+            let d = BASE64_DECODE[d_byte as usize];
+            if (c | d) & 0x80 != 0 {
+                return Err(refused());
+            }
+            out.extend_from_slice(&[(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d]);
+        }
     }
     Ok(out)
 }

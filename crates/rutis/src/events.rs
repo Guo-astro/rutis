@@ -26,6 +26,7 @@ mod api;
 mod args;
 pub(crate) mod catalog;
 pub(crate) mod kinds;
+mod no_result_probe;
 pub(crate) mod remote;
 pub(crate) mod wire;
 
@@ -214,13 +215,14 @@ pub(crate) fn into_typed<V: Serialize + DeserializeOwned + Send + 'static>(
 }
 
 /// The event as an `Arc<E>`: the dispatch's own when it carries an `E`,
-/// otherwise decoded through the bus's transcoder.
+/// otherwise decoded through the bus's transcoder (cached per payload).
 #[inline]
 pub(crate) fn typed_arc<E: Event>(inv: &Inv<'_>) -> Result<Arc<E>, Error> {
     if let Some(event) = inv.event.shared::<E>() {
         return Ok(event);
     }
-    wire::decode_event::<E>(&*inv.bus.transcoder(), inv.event).map(|event| Arc::new(*event))
+    inv.event
+        .cached_or_decode::<E>(|| wire::decode_event::<E>(&*inv.bus.transcoder(), inv.event))
 }
 
 pub(crate) trait ErasedAsync: Send + Sync + 'static {

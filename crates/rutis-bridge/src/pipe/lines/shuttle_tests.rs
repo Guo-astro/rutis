@@ -143,14 +143,15 @@ impl Drop for Stream {
 /// holds, as the channel's closer does).
 fn sender(stream: Stream) -> (Arc<Writer<Stream>>, LineSender<Stream>) {
     let writer = Arc::new(Writer::new(stream));
-    let sender = LineSender(
-        writer.clone(),
-        End {
+    let sender = LineSender {
+        writer: writer.clone(),
+        end: End {
             ended: Arc::default(),
             closer: Arc::new(Nothing),
             max_message: MAX_MESSAGE,
         },
-    );
+        binary: false,
+    };
     (writer, sender)
 }
 

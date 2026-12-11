@@ -1088,6 +1088,7 @@ function dispatchCall(target, method, args) {
         return Promise.all([dispose(), peer.drain()]).then(() => null)
       // The logical bus (#464): the host runs a listener of this process.
       case 'events.call': return bus.call(args?.[0] ?? {})
+      case 'events.call_batch': return bus.callBatch(args?.[0] ?? {})
       case 'get': {
         // A live read of a declared service property.
         const [handle, property] = args ?? []

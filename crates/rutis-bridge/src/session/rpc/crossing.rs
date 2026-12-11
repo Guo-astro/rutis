@@ -129,17 +129,6 @@ pub(super) fn json_size(value: &impl serde::Serialize) -> usize {
     count.0
 }
 
-/// The largest of a call's encoded arguments, when they are a list: the
-/// one a message over the limit is blamed on.
-fn largest(args: &WireValue) -> Option<usize> {
-    let sizes: Vec<usize> = match args {
-        WireValue::List(items) => items.iter().map(json_size).collect(),
-        WireValue::Data(Json::Array(items)) => items.iter().map(json_size).collect(),
-        _ => return None,
-    };
-    (0..sizes.len()).max_by_key(|&index| sizes[index])
-}
-
 impl Connection {
     /// The far end, for messages: the endpoint it greeted as, the one this
     /// side expects, else `the far end`.
@@ -161,88 +150,6 @@ impl Connection {
     #[doc(hidden)]
     pub fn ending(&self, how: &str) {
         let _ = self.0.end.set(how.to_owned());
-    }
-
-    /// Encode a call's arguments (`args`, a list of them as a rule), each
-    /// nested at most [`MAX_DEPTH`] deep: a value error says which argument
-    /// of `call`. With the references they grant, given back on failure.
-    pub(super) fn encode_args(
-        &self,
-        args: &Value,
-        call: &dyn Fn() -> String,
-    ) -> Result<(WireValue, Vec<u64>), Error> {
-        let mut grants = Vec::new();
-        let result = match args {
-            Value::List(items) => items
-                .iter()
-                .enumerate()
-                .map(|(index, item)| {
-                    self.encode_inner(item, MAX_DEPTH, &mut grants)
-                        .map_err(|error| of_argument(error, index, call))
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map(WireValue::List),
-            Value::Data(Json::Array(items)) => self
-                .encode_inner(args, MAX_DEPTH + 1, &mut grants)
-                .map_err(|error| {
-                    // Data holds no references: each argument alone says
-                    // which one it is.
-                    let index = items.iter().position(|item| {
-                        self.encode(&Value::Data(item.clone()), MAX_DEPTH).is_err()
-                    });
-                    match index {
-                        Some(index) => of_argument(error, index, call),
-                        None => error,
-                    }
-                }),
-            args => {
-                self.encode_inner(args, MAX_DEPTH + 1, &mut grants)
-                    .map_err(|error| match error {
-                        Error::Value { message, reason } => Error::Value {
-                            message: format!("{}: the arguments cannot be sent: {message}", call()),
-                            reason,
-                        },
-                        error => error,
-                    })
-            }
-        };
-        match result {
-            Ok(wire) => Ok((wire, grants)),
-            Err(error) => {
-                self.ungrant(grants);
-                Err(error)
-            }
-        }
-    }
-
-    /// `frame` as sent, or, over the channel's `limit`, why not: a value
-    /// error naming the largest argument of `call` (a call's frame) or the
-    /// result.
-    pub(super) fn serialized(
-        &self,
-        frame: &Frame,
-        limit: Option<usize>,
-        call: &dyn Fn() -> String,
-    ) -> Result<Vec<u8>, Error> {
-        let bytes = serde_json::to_vec(frame).map_err(transport)?;
-        let Some(limit) = limit.filter(|limit| bytes.len() > *limit) else {
-            return Ok(bytes);
-        };
-        let reason = over_limit(bytes.len(), limit);
-        let args = match frame {
-            Frame::Invoke { args, .. } | Frame::Call { args, .. } => args,
-            _ => return Err(Error::why("limit", format!("{}: {reason}", call()))),
-        };
-        Err(match largest(args) {
-            Some(index) => of_argument(Error::why("limit", reason.as_str()), index, call),
-            None => {
-                let call = call();
-                Error::why(
-                    "limit",
-                    format!("{call}: the arguments cannot be sent: {reason}"),
-                )
-            }
-        })
     }
 }
 
