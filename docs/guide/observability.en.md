@@ -55,7 +55,7 @@ Only fixed boundaries and fixed enums. No payloads, arguments, results, user ide
 | operation | phase | Meaning |
 | --- | --- | --- |
 | `EventDispatch` | `Admission` | a non-empty `emit` was admitted (count only) |
-| `EventDispatch` | `Selection` | a non-empty dispatch selected listeners (count only) |
+| `EventDispatch` | `Selection` | a non-empty dispatch selected at least one `live()` listener (count only) |
 | `EventDispatch` | `Listener` | listener execution, errors and latency |
 | `ServiceCall` | `Lookup` | service lookup |
 | `FiberLifecycle` | `Apply` | plugin apply |

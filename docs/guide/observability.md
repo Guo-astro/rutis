@@ -55,7 +55,7 @@ root.enable_source_map();
 | operation | phase | 含义 |
 | --- | --- | --- |
 | `EventDispatch` | `Admission` | 非空 `emit` 被接纳（只记次数） |
-| `EventDispatch` | `Selection` | 非空 dispatch 选中 listener（只记次数） |
+| `EventDispatch` | `Selection` | 非空 dispatch 选中至少一个 `live()` listener（只记次数） |
 | `EventDispatch` | `Listener` | listener 执行，含错误和时延 |
 | `ServiceCall` | `Lookup` | 服务查找 |
 | `FiberLifecycle` | `Apply` | plugin apply |

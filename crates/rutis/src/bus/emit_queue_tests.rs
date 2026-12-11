@@ -4,6 +4,7 @@
 
 use super::emit_queue::{KeyQueueInner, QueuedEmit};
 use super::run::{FilterSpec, OwnedInv};
+use super::snapshot::EventName;
 use super::table::Selected;
 use super::*;
 use crate::ctx::Ctx;
@@ -21,7 +22,7 @@ impl Event for Ping {
     type Value = ();
 }
 
-fn make_queued(bus: &EventBus, ctx: &Ctx, name: &Arc<str>, seq: u64) -> QueuedEmit {
+fn make_queued(bus: &EventBus, ctx: &Ctx, name: &EventName, seq: u64) -> QueuedEmit {
     QueuedEmit {
         seq,
         entries: Selected::from_vec(Vec::new()),
@@ -44,7 +45,7 @@ fn make_queued(bus: &EventBus, ctx: &Ctx, name: &Arc<str>, seq: u64) -> QueuedEm
 async fn key_queue_inner_tracks_out_of_order_completion_and_head_sweep() {
     let ctx = Ctx::root().unwrap();
     let bus = ctx.events().clone();
-    let name: Arc<str> = Arc::from("unit/ooo");
+    let name = EventName::Static("unit/ooo");
     let mut inner = KeyQueueInner::default();
     let t0 = Instant::now();
     let t1 = t0 + Duration::from_millis(10);
@@ -106,7 +107,7 @@ async fn out_of_order_async_completions_report_accurate_backlog_and_retire() {
         })
         .unwrap();
 
-    let name: Arc<str> = Arc::from("ooo/1");
+    let name = EventName::Static("ooo/1");
     let s0 = bus
         .emit_erased(
             &ctx,
@@ -222,7 +223,7 @@ fn worker_guard_drop_during_runtime_shutdown_clears_queued_emits_and_counts() {
         FilterAnswer::Pending(Box::pin(std::future::pending()))
     }));
 
-    let name: Arc<str> = Arc::from("shutdown/queued");
+    let name = EventName::Static("shutdown/queued");
     let _rx0 = bus
         .emit_erased(
             &ctx,

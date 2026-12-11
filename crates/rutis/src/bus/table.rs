@@ -364,6 +364,13 @@ impl Shared {
     }
 }
 
+/// Listener table keyed by event name and numeric entry ID.
+///
+/// Trust boundary: `exact` and `shared` use [`FxHashMap`] (non-cryptographic
+/// hashing) on the assumption that event names are registered by trusted host
+/// plugins or local bridge runtimes rather than attacker-controlled arbitrary
+/// strings. Host applications that forward untrusted external input into
+/// dynamic event names must validate or bound the key space at the boundary.
 #[derive(Default)]
 pub(crate) struct Table {
     exact: FxHashMap<Arc<str>, Vec<Arc<Entry>>>,
@@ -509,21 +516,9 @@ impl Table {
     /// any entry that stopped being live after its dispatch selected it: an
     /// entry that is not live never is again (it is withdrawn, its owner is
     /// closing or gone, or the generation it was registered in has ended).
-    #[cfg_attr(not(all(test, rutis_shuttle)), allow(dead_code))]
-    pub fn shared(&mut self, name: &Arc<str>) -> Option<Selected> {
-        self.shared_by_name(name, || name.clone())
-    }
-
     pub fn shared_name(&mut self, name: &EventName) -> Option<Selected> {
-        self.shared_by_name(name.as_str(), || name.to_arc())
-    }
-
-    fn shared_by_name(
-        &mut self,
-        name: &str,
-        to_arc: impl FnOnce() -> Arc<str>,
-    ) -> Option<Selected> {
-        let cached = self.shared.get(name).and_then(|s| {
+        let key = name.as_str();
+        let cached = self.shared.get(key).and_then(|s| {
             let base = s.list.upgrade()?;
             Some((base, s.before.clone(), s.after.clone()))
         });
@@ -531,18 +526,18 @@ impl Table {
             Some(parts) => parts,
             None => {
                 let mut all: Vec<Arc<Entry>> = Vec::new();
-                if let Some(list) = self.exact.get(name) {
+                if let Some(list) = self.exact.get(key) {
                     all.extend(list.iter().filter(|e| live_for_selection(e)).cloned());
                 }
                 let exact = all.len();
                 all.extend(
                     self.prefixes
                         .iter()
-                        .filter(|e| name.starts_with(&*e.name) && live_for_selection(e))
+                        .filter(|e| key.starts_with(&*e.name) && live_for_selection(e))
                         .cloned(),
                 );
                 if all.is_empty() {
-                    self.shared.remove(name);
+                    self.shared.remove(key);
                     return None;
                 }
                 if exact > 0 && all.len() > exact {
@@ -555,7 +550,7 @@ impl Table {
                     self.shared_prune = (self.shared.len() * 2).max(64);
                 }
                 self.shared.insert(
-                    to_arc(),
+                    name.to_arc(),
                     Shared {
                         list: Arc::downgrade(&list),
                         len: list.len(),

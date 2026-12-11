@@ -210,6 +210,10 @@ impl PrefixTrie {
 }
 
 /// Immutable read snapshot of [`Table`] rebuilt lazily after mutations.
+///
+/// Trust boundary: `exact` uses [`FxHashMap`] under the same trusted-plugin
+/// assumption documented in [`crate::hash`]; `PrefixTrie` is a deterministic
+/// byte trie with O(len(name)) worst-case lookup unaffected by hash collisions.
 pub(crate) struct TableSnapshot {
     /// Exact event names pre-merged with matching prefix entries and sorted
     /// by registration position.

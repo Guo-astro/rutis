@@ -109,7 +109,7 @@ This design adds no observability fields to `rutis-host` text output, ordinary p
 ### 3.1 Recording boundaries
 
 - `EventDispatch/Admission` records one count for an `emit` that selected at least one listener; an empty `emit` returns before the metrics check, and admission latency is not recorded in the first version. Admission for `parallel`, `serial`, and `waterfall` is not wired yet.
-- `EventDispatch/Selection` records the count and outcome of non-empty selections only; selection latency is not recorded yet, so an empty dispatch does not check the mode at all when mode=`off`.
+- `EventDispatch/Selection` records the count and outcome of non-empty selections containing at least one `live()` listener (entries cached in `TableSnapshot` whose listeners were withdrawn or closing do not increment the counter); selection latency is not recorded yet, so an empty dispatch does not check the mode at all when mode=`off`.
 - `EventDispatch/Listener` records listener start/end boundaries; the first version records success as `ok` and panic/error/cancellation as `error`. `cancelled`, `timeout`, and `unknown` exist but are not split out yet.
 - `ServiceCall/Lookup` records only the lookup outcome category; the internal `TypeKey` is not exposed in a snapshot.
 - `FiberLifecycle/Apply` and `Cleanup` record the lifecycle phase and fixed outcome; cleanup names are not dynamic labels.

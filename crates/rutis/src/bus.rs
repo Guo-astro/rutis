@@ -53,9 +53,15 @@ fn remote_site() -> u32 {
     0
 }
 
-/// Count one non-empty selection, and say whether listener calls should be
-/// timed. Empty dispatches return before this check, so their hot path has no
-/// observability branch at all.
+/// Count one non-empty selection when at least one selected entry is still
+/// `live()`, and report whether listener calls should be timed.
+///
+/// `TableSnapshot` caches entries without re-checking `live()` on every
+/// lookup, so checking `entries.iter().any(|e| e.live())` preserves the
+/// observable rule that `EventDispatch/Selection` counts only selections with
+/// at least one live listener (matching pre-snapshot `Table::select`
+/// behavior). Empty dispatches return before this check, so their hot path has
+/// no observability branch at all.
 #[cfg(feature = "observability")]
 fn observe_selection_if_live(ctx: &Ctx, entries: &[Arc<Entry>]) -> bool {
     match ctx.shared().metrics() {
@@ -421,6 +427,11 @@ impl EventBus {
             if !changes.is_empty() {
                 self.invalidate_snapshot(&state);
             }
+            debug_assert_eq!(
+                self.core.entry_count.load(Ordering::Acquire),
+                state.table.total_entries(),
+                "entry_count drifted from table.total_entries()"
+            );
             let seq = self.enqueue(&state, changes);
             (out, seq)
         };
@@ -750,6 +761,11 @@ impl EventBus {
                 }
             }
             let state = self.core.state.lock().unwrap();
+            debug_assert_eq!(
+                self.core.entry_count.load(Ordering::Acquire),
+                state.table.total_entries(),
+                "entry_count drifted from table.total_entries()"
+            );
             let snap = {
                 let mut guard = self.core.snapshot.write().unwrap();
                 if self.core.snapshot_valid.load(Ordering::Acquire) {
@@ -972,6 +988,11 @@ impl EventBus {
                 return finish_empty(started);
             }
             let mut state = self.core.state.lock().unwrap();
+            debug_assert_eq!(
+                self.core.entry_count.load(Ordering::Acquire),
+                state.table.total_entries(),
+                "entry_count drifted from table.total_entries()"
+            );
             let selected = state.table.shared_name(&name);
             #[cfg(feature = "testing")]
             let hooks = if has_hooks {
@@ -1660,5 +1681,7 @@ mod catalog_sync_tests {
 mod emit_queue_tests;
 #[cfg(test)]
 mod prop_tests;
+#[cfg(test)]
+mod snapshot_tests;
 #[cfg(test)]
 mod transient_tests;

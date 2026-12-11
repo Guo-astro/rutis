@@ -1,5 +1,11 @@
 //! Fast, zero-dependency non-cryptographic hasher for internal kernel maps
 //! (listener tables, service registry, emit queues).
+//!
+//! Trust boundary: `FxHasher` is not DoS-resistant against adversarial key
+//! collisions. Rutis assumes event names, listener IDs, and service keys come
+//! from trusted host plugins and local bridge runtimes managed by the host
+//! process. Applications bridging untrusted external input into dynamic event
+//! names must allowlist or bound keys before registering or emitting.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
