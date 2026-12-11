@@ -69,3 +69,11 @@ group = [
     { name = "agent_probe", path = "dsh/probes/agent-probe.ts" },
 ]
 provide = ["aimux"]
+
+# The aimux bridge lives behind `#[cfg(all(unix, dsh_installed))]`: the build
+# script sets `dsh_installed` only where dsh is installed, so Cargo 1.100's
+# `unused_dependencies` lint, which sees only the configuration being built,
+# reports `aimux-llm` unused everywhere else.
+[lints.cargo]
+unused_dependencies = "allow"
+

@@ -24,3 +24,11 @@ path = "../../node/rutis-runtime/test/fixtures/fragile.ts"
 
 [package.metadata.rutis-cordis.mounts.bench]
 path = "../../node/rutis-runtime/test/fixtures/bench.ts"
+
+# The crate body is `#![cfg(all(unix, dsh_baseline))]`: the build script sets
+# `dsh_baseline` only where the mounted plugins are installed, so Cargo 1.100's
+# `unused_dependencies` lint, which sees only the configuration being built,
+# reports `rutis-bridge` unused everywhere else.
+[lints.cargo]
+unused_dependencies = "allow"
+
