@@ -11,10 +11,14 @@ use std::sync::Arc;
 use super::table::{Entry, Table};
 use crate::hash::FxHashMap;
 
-/// Event name avoiding heap allocation for static `E::NAME` dispatches.
+const INLINE_NAME_CAP: usize = 22;
+
+/// Event name avoiding heap allocation for static `E::NAME` and atomic
+/// refcount traffic for short dynamic names (`<= 22` bytes).
 #[derive(Clone)]
 pub(crate) enum EventName {
     Static(&'static str),
+    Inline { len: u8, buf: [u8; INLINE_NAME_CAP] },
     Dynamic(Arc<str>),
 }
 
@@ -23,6 +27,12 @@ impl EventName {
     pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::Static(s) => s,
+            Self::Inline { len, buf } => {
+                debug_assert!((*len as usize) <= INLINE_NAME_CAP);
+                // SAFETY: `Inline` is only constructed from valid UTF-8 `&str` bytes
+                // with `len as usize <= INLINE_NAME_CAP`.
+                unsafe { std::str::from_utf8_unchecked(&buf[..*len as usize]) }
+            }
             Self::Dynamic(s) => s,
         }
     }
@@ -30,6 +40,7 @@ impl EventName {
     pub(crate) fn to_arc(&self) -> Arc<str> {
         match self {
             Self::Static(s) => Arc::from(*s),
+            Self::Inline { .. } => Arc::from(self.as_str()),
             Self::Dynamic(s) => s.clone(),
         }
     }
@@ -89,7 +100,17 @@ impl From<&'static str> for EventName {
 impl From<Arc<str>> for EventName {
     #[inline]
     fn from(s: Arc<str>) -> Self {
-        Self::Dynamic(s)
+        let bytes = s.as_bytes();
+        if bytes.len() <= INLINE_NAME_CAP {
+            let mut buf = [0u8; INLINE_NAME_CAP];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Dynamic(s)
+        }
     }
 }
 

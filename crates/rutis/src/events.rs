@@ -17,10 +17,10 @@ use std::task::{Context, Poll};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::bus::inline_future::{InlineSlot, ReusableSlot, SlabPoll, SlotPoll, SlotSlab};
 use crate::bus::run::{AsyncNext, Inv, SyncNext};
 use crate::ctx::Ctx;
 use crate::error::Error;
-use crate::BoxFuture;
 
 mod api;
 mod args;
@@ -199,17 +199,23 @@ impl ListenerInfo {
     }
 }
 
+#[inline]
 pub(crate) fn into_typed<V: Serialize + DeserializeOwned + Send + 'static>(
     inv: &Inv<'_>,
     value: Option<Value>,
 ) -> Result<Option<V>, Error> {
-    value
-        .map(|value| value.into_typed::<V>(&*inv.bus.transcoder()))
-        .transpose()
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value.try_into_same::<V>() {
+        Ok(typed) => Ok(Some(typed)),
+        Err(value) => value.into_typed::<V>(&*inv.bus.transcoder()).map(Some),
+    }
 }
 
 /// The event as an `Arc<E>`: the dispatch's own when it carries an `E`,
 /// otherwise decoded through the bus's transcoder.
+#[inline]
 pub(crate) fn typed_arc<E: Event>(inv: &Inv<'_>) -> Result<Arc<E>, Error> {
     if let Some(event) = inv.event.shared::<E>() {
         return Ok(event);
@@ -218,12 +224,35 @@ pub(crate) fn typed_arc<E: Event>(inv: &Inv<'_>) -> Result<Arc<E>, Error> {
 }
 
 pub(crate) trait ErasedAsync: Send + Sync + 'static {
-    fn call<'a>(
+    fn start_in_slot<'a>(
         &'a self,
         ctx: &'a Ctx,
         inv: &'a Inv<'a>,
         next: Option<AsyncNext>,
-    ) -> BoxFuture<'a, Result<Option<Value>, Error>>;
+        cx: &mut Context<'_>,
+        slot: Pin<&mut InlineSlot<'a, Result<Option<Value>, Error>>>,
+    ) -> Poll<Result<Option<Value>, Error>>;
+
+    fn start_in_heap(
+        &self,
+        ctx: &Ctx,
+        inv: &Inv<'_>,
+        next: Option<AsyncNext>,
+        cx: &mut Context<'_>,
+        slot: &mut ReusableSlot,
+    ) -> SlotPoll<Result<Option<Value>, Error>>;
+
+    /// SAFETY: caller guarantees `index` is exclusively accessed at most once
+    /// on `slab` and any returned `SlabHandle` is dropped before `slab`.
+    unsafe fn start_in_slab(
+        &self,
+        ctx: &Ctx,
+        inv: &Inv<'_>,
+        next: Option<AsyncNext>,
+        cx: &mut Context<'_>,
+        slab: &SlotSlab,
+        index: usize,
+    ) -> SlabPoll<Result<Option<Value>, Error>>;
 }
 
 pub(crate) trait ErasedSync: Send + Sync + 'static {
@@ -237,23 +266,28 @@ pub(crate) trait ErasedSync: Send + Sync + 'static {
     ) -> Result<Option<Value>, Error>;
 }
 
-/// Catches a panic while polling a future inline. `apply` runs inline in the
-/// driver task, so there is no `JoinError` to catch it.
-pub(crate) struct CatchUnwind<F>(Pin<Box<F>>);
+/// Catches a panic while polling a future inline without heap allocation.
+pub(crate) struct CatchUnwind<F> {
+    fut: F,
+}
 
 impl<F> CatchUnwind<F> {
+    #[inline]
     pub(crate) fn new(fut: F) -> Self {
-        Self(Box::pin(fut))
+        Self { fut }
     }
 }
 
 impl<F: Future> Future for CatchUnwind<F> {
     type Output = Result<F::Output, Box<dyn Any + Send>>;
 
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let inner =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| this.0.as_mut().poll(cx)));
+        // SAFETY: `fut` is structurally pinned inside `CatchUnwind`;
+        // `CatchUnwind` never moves `fut` after pinning and implements no
+        // custom `Drop` that moves `fut`.
+        let fut = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
+        let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.poll(cx)));
         match inner {
             Ok(poll) => poll.map(Ok),
             Err(p) => Poll::Ready(Err(p)),

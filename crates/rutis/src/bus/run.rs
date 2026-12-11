@@ -3,14 +3,16 @@
 
 use crate::host::CtxHost;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
+use std::task::{Context, Poll};
 
+use super::inline_future::{InlineSlot, ReusableSlot, SlabHandle, SlabPoll, SlotPoll, SlotSlab};
 use super::snapshot::{EventName, FastEntries};
-use super::table::{Body, CallFlight, DispatchFlight, Entry};
+use super::table::{Admit, Body, CallFlight, DispatchFlight, Entry};
 use super::EventBus;
 use crate::ctx::Ctx;
 use crate::error::{panic_error, Error, ErrorKind};
@@ -19,7 +21,7 @@ use crate::events::{
     RawTerminal, RemoteCall, RemoteNext, RemoteSyncCall, Value,
 };
 #[cfg(feature = "observability")]
-use crate::observability::{outcome_of, CallSample, CodeSiteId};
+use crate::observability::{outcome_of, CallSample, CodeSiteId, OwnedCallSample};
 use crate::BoxFuture;
 
 /// One call's view of its dispatch.
@@ -199,14 +201,62 @@ fn caught<T>(out: Result<Result<T, Error>, Box<dyn std::any::Any + Send>>) -> Re
 // ── async calls ──────────────────────────────────────────────────
 
 pub(crate) trait ErasedTerminal: Sync {
-    fn call<'a>(&'a self, inv: &'a Inv<'a>) -> BoxFuture<'a, Result<Option<Value>, Error>>;
+    fn start_in_slot<'a>(
+        &'a self,
+        inv: &'a Inv<'a>,
+        cx: &mut Context<'_>,
+        slot: Pin<&mut InlineSlot<'a, Result<Option<Value>, Error>>>,
+    ) -> Poll<Result<Option<Value>, Error>>;
+
+    /// SAFETY: caller guarantees `index` is exclusively accessed at most once
+    /// on `slab` and any returned `SlabHandle` is dropped before `slab`.
+    unsafe fn start_in_slab(
+        &self,
+        inv: &Inv<'_>,
+        cx: &mut Context<'_>,
+        slab: &SlotSlab,
+        index: usize,
+    ) -> SlabPoll<Result<Option<Value>, Error>>;
+}
+
+pub(crate) async fn call_terminal(
+    terminal: &dyn ErasedTerminal,
+    inv: &Inv<'_>,
+) -> Result<Option<Value>, Error> {
+    let slot = InlineSlot::new();
+    tokio::pin!(slot);
+    let mut started = false;
+    std::future::poll_fn(|cx| {
+        if !started {
+            started = true;
+            terminal.start_in_slot(inv, cx, slot.as_mut())
+        } else {
+            slot.as_mut().poll_existing(cx)
+        }
+    })
+    .await
 }
 
 pub(crate) struct NoTerminal;
 
 impl ErasedTerminal for NoTerminal {
-    fn call<'a>(&'a self, _: &'a Inv<'a>) -> BoxFuture<'a, Result<Option<Value>, Error>> {
-        Box::pin(std::future::ready(Ok(None)))
+    fn start_in_slot<'a>(
+        &'a self,
+        _: &'a Inv<'a>,
+        _: &mut Context<'_>,
+        _: Pin<&mut InlineSlot<'a, Result<Option<Value>, Error>>>,
+    ) -> Poll<Result<Option<Value>, Error>> {
+        Poll::Ready(Ok(None))
+    }
+
+    unsafe fn start_in_slab(
+        &self,
+        _: &Inv<'_>,
+        _: &mut Context<'_>,
+        _: &SlotSlab,
+        _: usize,
+    ) -> SlabPoll<Result<Option<Value>, Error>> {
+        SlabPoll::Done(Ok(None))
     }
 }
 
@@ -214,17 +264,55 @@ impl ErasedTerminal for NoTerminal {
 pub(crate) struct RawTerm(pub Mutex<Option<RawTerminal>>);
 
 impl ErasedTerminal for RawTerm {
-    fn call<'a>(&'a self, inv: &'a Inv<'a>) -> BoxFuture<'a, Result<Option<Value>, Error>> {
+    fn start_in_slot<'a>(
+        &'a self,
+        inv: &'a Inv<'a>,
+        cx: &mut Context<'_>,
+        slot: Pin<&mut InlineSlot<'a, Result<Option<Value>, Error>>>,
+    ) -> Poll<Result<Option<Value>, Error>> {
         match self.0.lock().unwrap().take() {
             Some(RawTerminal::Async(f)) => {
-                let fut = f(inv.event);
-                Box::pin(async move { caught(CatchUnwind::new(fut).await) })
+                let fut = match catch_unwind(AssertUnwindSafe(|| f(inv.event))) {
+                    Ok(fut) => fut,
+                    Err(panic) => return Poll::Ready(Err(panic_error(panic))),
+                };
+                slot.start(cx, async move { caught(CatchUnwind::new(fut).await) })
             }
-            Some(RawTerminal::Sync(f)) => Box::pin(std::future::ready(
+            Some(RawTerminal::Sync(f)) => Poll::Ready(
                 catch_unwind(AssertUnwindSafe(|| f(inv.event)))
                     .unwrap_or_else(|panic| Err(panic_error(panic))),
-            )),
-            None => Box::pin(std::future::ready(Ok(None))),
+            ),
+            None => Poll::Ready(Ok(None)),
+        }
+    }
+
+    unsafe fn start_in_slab(
+        &self,
+        inv: &Inv<'_>,
+        cx: &mut Context<'_>,
+        slab: &SlotSlab,
+        index: usize,
+    ) -> SlabPoll<Result<Option<Value>, Error>> {
+        match self.0.lock().unwrap().take() {
+            Some(RawTerminal::Async(f)) => {
+                let fut = match catch_unwind(AssertUnwindSafe(|| f(inv.event))) {
+                    Ok(fut) => fut,
+                    Err(panic) => return SlabPoll::Done(Err(panic_error(panic))),
+                };
+                // SAFETY: forwarded from caller's contract on `(slab, index)`.
+                unsafe {
+                    slab.start_at(
+                        index,
+                        cx,
+                        async move { caught(CatchUnwind::new(fut).await) },
+                    )
+                }
+            }
+            Some(RawTerminal::Sync(f)) => SlabPoll::Done(
+                catch_unwind(AssertUnwindSafe(|| f(inv.event)))
+                    .unwrap_or_else(|panic| Err(panic_error(panic))),
+            ),
+            None => SlabPoll::Done(Ok(None)),
         }
     }
 }
@@ -239,6 +327,10 @@ pub(crate) struct Chain {
     /// Slot `i`: the call that holds the `next` starting at entry `i` has
     /// ended, so that `next` is `Ended` (as when its waterfall was over).
     ended: Ended,
+    /// Per-entry fixed-address slot slab (`entries.len() + 1`, last slot for terminal).
+    slots: SlotSlab,
+    #[cfg(feature = "observability")]
+    observed: bool,
 }
 
 /// The ended slots of a [`Chain`]: bits of one word up to 64 slots (no
@@ -257,19 +349,21 @@ impl Ended {
         }
     }
 
+    #[inline]
     fn set(&self, slot: usize) {
         match self {
             Ended::Few(bits) => {
-                bits.fetch_or(1 << slot, Ordering::SeqCst);
+                bits.fetch_or(1 << slot, Ordering::Release);
             }
-            Ended::Many(slots) => slots[slot].store(true, Ordering::SeqCst),
+            Ended::Many(slots) => slots[slot].store(true, Ordering::Release),
         }
     }
 
+    #[inline]
     fn get(&self, slot: usize) -> bool {
         match self {
-            Ended::Few(bits) => bits.load(Ordering::SeqCst) & (1 << slot) != 0,
-            Ended::Many(slots) => slots[slot].load(Ordering::SeqCst),
+            Ended::Few(bits) => bits.load(Ordering::Acquire) & (1 << slot) != 0,
+            Ended::Many(slots) => slots[slot].load(Ordering::Acquire),
         }
     }
 }
@@ -287,160 +381,495 @@ impl AsyncNext {
         entries: FastEntries,
         terminal: Box<dyn ErasedTerminal + Send>,
     ) -> Self {
-        let ended = Ended::new(entries.len() + 1);
+        let count = entries.len();
+        let ended = Ended::new(count + 1);
+        let slots = SlotSlab::new(count + 1);
+        #[cfg(feature = "observability")]
+        let observed = inv.emitter.shared().metrics().is_some();
         AsyncNext {
             chain: Arc::new(Chain {
                 inv,
                 entries,
                 terminal,
                 ended,
+                slots,
+                #[cfg(feature = "observability")]
+                observed,
             }),
             from: 0,
         }
     }
 
     /// The call holding it has ended.
+    #[inline]
     pub fn ended(&self) -> bool {
         self.chain.ended.get(self.from)
     }
 
-    /// Marks it ended when dropped: held by the call it belongs to.
-    pub fn end_on_drop(&self) -> EndOnDrop {
-        EndOnDrop(self.chain.clone(), self.from)
-    }
-
-    pub fn invoke(self) -> BoxFuture<'static, Result<Option<Value>, Error>> {
-        #[cfg(feature = "observability")]
-        if self.chain.inv.emitter.shared().metrics().is_some() {
-            return Box::pin(async move { run_from::<true>(&self.chain, self.from).await });
+    /// Run the rest of the waterfall without per-hop `Box::pin`.
+    #[inline]
+    pub fn run(self) -> WaterfallRunFut {
+        WaterfallRunFut {
+            state: WaterfallState::Init(self),
         }
-        Box::pin(async move { run_from::<false>(&self.chain, self.from).await })
     }
 
-    /// [`invoke`](Self::invoke), its value as a `V` (a listener's `next`).
-    pub fn invoke_typed<V>(self) -> BoxFuture<'static, Result<Option<V>, Error>>
+    /// Run the rest of the waterfall and decode its value as `V`, without per-hop `Box::pin`.
+    #[inline]
+    pub fn run_typed<V>(self) -> WaterfallTypedFut<V>
     where
         V: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
     {
-        #[cfg(feature = "observability")]
-        if self.chain.inv.emitter.shared().metrics().is_some() {
-            return Box::pin(async move {
-                let value = run_from::<true>(&self.chain, self.from).await?;
-                crate::events::into_typed::<V>(&self.chain.inv.inv(), value)
-            });
+        WaterfallTypedFut {
+            inner: self.run(),
+            _v: PhantomData,
         }
-        Box::pin(async move {
-            let value = run_from::<false>(&self.chain, self.from).await?;
-            crate::events::into_typed::<V>(&self.chain.inv.inv(), value)
-        })
+    }
+
+    pub fn invoke(self) -> BoxFuture<'static, Result<Option<Value>, Error>> {
+        Box::pin(self.run())
     }
 }
 
-/// The rest of `chain` from entry `from` on: the first entry still there,
-/// with the rest after it as its `next`; the terminal when none is left.
-async fn run_from<const METRICS: bool>(
-    chain: &Arc<Chain>,
-    from: usize,
-) -> Result<Option<Value>, Error> {
-    let inv = chain.inv.inv();
-    // The rest of the chain: this call reaches the first entry that admits it
-    // and hands the rest to that entry's `next`, so one owner at most.
-    let mut flight = DispatchFlight::new(inv.dispatch, 1);
-    for index in from..chain.entries.len() {
-        let entry = &chain.entries[index];
-        // Withdrawn since the snapshot: skipped, as if never selected.
-        if !inv.bus.start(entry, &mut flight) {
-            continue;
-        }
-        let next = AsyncNext {
-            chain: chain.clone(),
-            from: index + 1,
-        };
-        let out = call_async::<METRICS>(entry, &inv, Some(next)).await;
-        drop(flight);
-        return out;
-    }
-    chain.terminal.call(&inv).await
+/// RAII guard for synchronous waterfall listener completion / unwind:
+/// marks `end_slot` ended and releases `counted_entry`'s owner flight.
+struct WaterfallCallGuard<'a> {
+    chain: &'a Chain,
+    counted_entry: Option<usize>,
+    end_slot: Option<usize>,
 }
 
-/// See [`AsyncNext::end_on_drop`].
-pub(crate) struct EndOnDrop(Arc<Chain>, usize);
+impl WaterfallCallGuard<'_> {
+    #[inline]
+    fn take(mut self) -> (Option<usize>, Option<usize>) {
+        let counted = self.counted_entry.take();
+        let end = self.end_slot.take();
+        (counted, end)
+    }
+}
 
-impl Drop for EndOnDrop {
+impl Drop for WaterfallCallGuard<'_> {
+    #[inline]
     fn drop(&mut self) {
-        self.0.ended.set(self.1);
+        if let Some(slot) = self.end_slot.take() {
+            self.chain.ended.set(slot);
+        }
+        if let Some(idx) = self.counted_entry.take() {
+            self.chain.entries[idx].owner.finish_event();
+        }
     }
 }
 
-/// Call one entry in an async mode. `next` only in a waterfall.
-pub(crate) fn call_async<'a, const METRICS: bool>(
+enum WaterfallState {
+    Init(AsyncNext),
+    Active {
+        /// Declared BEFORE `chain` so `handle` always drops while `chain.slots` is live.
+        handle: SlabHandle<Result<Option<Value>, Error>>,
+        chain: Arc<Chain>,
+        counted_entry: Option<usize>,
+        end_slot: Option<usize>,
+        #[cfg(feature = "observability")]
+        sample: Option<OwnedCallSample>,
+    },
+    Remote {
+        fut: BoxFuture<'static, Result<Option<Value>, Error>>,
+        chain: Arc<Chain>,
+        counted_entry: Option<usize>,
+        end_slot: usize,
+        #[cfg(feature = "observability")]
+        sample: Option<OwnedCallSample>,
+    },
+    Done,
+}
+
+/// Compact `Unpin + Send` future driving one hop of an async waterfall through
+/// `Chain.slots` with zero per-hop `Box::pin` allocations.
+pub(crate) struct WaterfallRunFut {
+    state: WaterfallState,
+}
+
+impl WaterfallRunFut {
+    fn poll_inner(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<(Result<Option<Value>, Error>, Option<Arc<Chain>>)> {
+        let state = std::mem::replace(&mut self.state, WaterfallState::Done);
+        match state {
+            WaterfallState::Init(next) => {
+                let chain = next.chain;
+                let inv = chain.inv.inv();
+                let entries = chain.entries.as_slice();
+                for (offset, entry) in entries[next.from..].iter().enumerate() {
+                    let index = next.from + offset;
+                    let admit = entry.admit_for_dispatch(inv.dispatch);
+                    if matches!(admit, Admit::Skipped) {
+                        continue;
+                    }
+                    let newly_counted = matches!(admit, Admit::NewlyCounted);
+                    if !inv.bus.claimed(entry) {
+                        if newly_counted {
+                            entry.owner.counted_by.store(0, Ordering::Relaxed);
+                            entry.owner.finish_event();
+                        }
+                        continue;
+                    }
+                    let end_slot = index + 1;
+                    let finish_guard = WaterfallCallGuard {
+                        chain: &chain,
+                        counted_entry: newly_counted.then_some(index),
+                        end_slot: Some(end_slot),
+                    };
+                    #[cfg(feature = "observability")]
+                    let sample = if chain.observed {
+                        chain
+                            .inv
+                            .emitter
+                            .shared()
+                            .instrument
+                            .metrics_arc()
+                            .map(|m| {
+                                OwnedCallSample::start_listener(
+                                    m,
+                                    CodeSiteId::from_raw(entry.code_site),
+                                )
+                            })
+                    } else {
+                        None
+                    };
+                    match &entry.body {
+                        Body::Async(listener) => {
+                            let child_next = AsyncNext {
+                                chain: chain.clone(),
+                                from: end_slot,
+                            };
+                            // SAFETY: `index < entries.len() < chain.slots.len()`, each index
+                            // is entered at most once per `Chain`, and any `SlabHandle` is
+                            // dropped before `chain` in `WaterfallRunFut::drop` / `poll_inner`.
+                            match unsafe {
+                                listener.start_in_slab(
+                                    &entry.ctx,
+                                    &inv,
+                                    Some(child_next),
+                                    cx,
+                                    &chain.slots,
+                                    index,
+                                )
+                            } {
+                                SlabPoll::Done(out) => {
+                                    #[cfg(feature = "observability")]
+                                    if let Some(sample) = sample {
+                                        sample.finish(outcome_of(out.is_ok()));
+                                    }
+                                    drop(finish_guard);
+                                    return Poll::Ready((out, Some(chain)));
+                                }
+                                SlabPoll::Pending(handle) => {
+                                    let (counted_entry, end_slot) = finish_guard.take();
+                                    self.state = WaterfallState::Active {
+                                        handle,
+                                        chain,
+                                        counted_entry,
+                                        end_slot,
+                                        #[cfg(feature = "observability")]
+                                        sample,
+                                    };
+                                    return Poll::Pending;
+                                }
+                            }
+                        }
+                        Body::Sync(listener) => {
+                            let out = catch_unwind(AssertUnwindSafe(|| {
+                                listener.call(&entry.ctx, &inv, None)
+                            }))
+                            .unwrap_or_else(|panic| Err(panic_error(panic)));
+                            #[cfg(feature = "observability")]
+                            if let Some(sample) = sample {
+                                sample.finish(outcome_of(out.is_ok()));
+                            }
+                            drop(finish_guard);
+                            return Poll::Ready((out, Some(chain)));
+                        }
+                        Body::Remote(_) => {
+                            let child_next = AsyncNext {
+                                chain: chain.clone(),
+                                from: end_slot,
+                            };
+                            let mut fut = remote_waterfall_owned(chain.clone(), index, child_next);
+                            match fut.as_mut().poll(cx) {
+                                Poll::Ready(out) => {
+                                    #[cfg(feature = "observability")]
+                                    if let Some(sample) = sample {
+                                        sample.finish(outcome_of(out.is_ok()));
+                                    }
+                                    drop(finish_guard);
+                                    return Poll::Ready((out, Some(chain)));
+                                }
+                                Poll::Pending => {
+                                    let (counted_entry, _) = finish_guard.take();
+                                    self.state = WaterfallState::Remote {
+                                        fut,
+                                        chain,
+                                        counted_entry,
+                                        end_slot,
+                                        #[cfg(feature = "observability")]
+                                        sample,
+                                    };
+                                    return Poll::Pending;
+                                }
+                            }
+                        }
+                    }
+                }
+                // No live entry remaining: run terminal in the final slab slot.
+                let term_idx = entries.len();
+                // SAFETY: terminal slot `entries.len()` is entered at most once per `Chain`.
+                match unsafe {
+                    chain
+                        .terminal
+                        .start_in_slab(&inv, cx, &chain.slots, term_idx)
+                } {
+                    SlabPoll::Done(out) => Poll::Ready((out, Some(chain))),
+                    SlabPoll::Pending(handle) => {
+                        self.state = WaterfallState::Active {
+                            handle,
+                            chain,
+                            counted_entry: None,
+                            end_slot: None,
+                            #[cfg(feature = "observability")]
+                            sample: None,
+                        };
+                        Poll::Pending
+                    }
+                }
+            }
+            WaterfallState::Active {
+                mut handle,
+                chain,
+                counted_entry,
+                end_slot,
+                #[cfg(feature = "observability")]
+                sample,
+            } => match handle.poll_in_place(cx) {
+                Poll::Ready(out) => {
+                    drop(handle);
+                    #[cfg(feature = "observability")]
+                    if let Some(sample) = sample {
+                        sample.finish(outcome_of(out.is_ok()));
+                    }
+                    if let Some(slot) = end_slot {
+                        chain.ended.set(slot);
+                    }
+                    if let Some(idx) = counted_entry {
+                        chain.entries[idx].owner.finish_event();
+                    }
+                    Poll::Ready((out, Some(chain)))
+                }
+                Poll::Pending => {
+                    self.state = WaterfallState::Active {
+                        handle,
+                        chain,
+                        counted_entry,
+                        end_slot,
+                        #[cfg(feature = "observability")]
+                        sample,
+                    };
+                    Poll::Pending
+                }
+            },
+            WaterfallState::Remote {
+                mut fut,
+                chain,
+                counted_entry,
+                end_slot,
+                #[cfg(feature = "observability")]
+                sample,
+            } => match fut.as_mut().poll(cx) {
+                Poll::Ready(out) => {
+                    drop(fut);
+                    #[cfg(feature = "observability")]
+                    if let Some(sample) = sample {
+                        sample.finish(outcome_of(out.is_ok()));
+                    }
+                    chain.ended.set(end_slot);
+                    if let Some(idx) = counted_entry {
+                        chain.entries[idx].owner.finish_event();
+                    }
+                    Poll::Ready((out, Some(chain)))
+                }
+                Poll::Pending => {
+                    self.state = WaterfallState::Remote {
+                        fut,
+                        chain,
+                        counted_entry,
+                        end_slot,
+                        #[cfg(feature = "observability")]
+                        sample,
+                    };
+                    Poll::Pending
+                }
+            },
+            WaterfallState::Done => panic!("WaterfallRunFut polled after completion"),
+        }
+    }
+}
+
+impl Future for WaterfallRunFut {
+    type Output = Result<Option<Value>, Error>;
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.poll_inner(cx) {
+            Poll::Ready((out, _chain)) => Poll::Ready(out),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for WaterfallRunFut {
+    #[inline]
+    fn drop(&mut self) {
+        let state = std::mem::replace(&mut self.state, WaterfallState::Done);
+        match state {
+            WaterfallState::Active {
+                handle,
+                chain,
+                counted_entry,
+                end_slot,
+                #[cfg(feature = "observability")]
+                sample,
+            } => {
+                // Drop `handle` FIRST so the future inside `chain.slots` drops before `chain`.
+                drop(handle);
+                #[cfg(feature = "observability")]
+                drop(sample);
+                if let Some(slot) = end_slot {
+                    chain.ended.set(slot);
+                }
+                if let Some(idx) = counted_entry {
+                    chain.entries[idx].owner.finish_event();
+                }
+            }
+            WaterfallState::Remote {
+                fut,
+                chain,
+                counted_entry,
+                end_slot,
+                #[cfg(feature = "observability")]
+                sample,
+            } => {
+                drop(fut);
+                #[cfg(feature = "observability")]
+                drop(sample);
+                chain.ended.set(end_slot);
+                if let Some(idx) = counted_entry {
+                    chain.entries[idx].owner.finish_event();
+                }
+            }
+            WaterfallState::Init(_) | WaterfallState::Done => {}
+        }
+    }
+}
+
+pub(crate) struct WaterfallTypedFut<V> {
+    inner: WaterfallRunFut,
+    _v: PhantomData<fn() -> V>,
+}
+
+impl<V> Future for WaterfallTypedFut<V>
+where
+    V: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
+{
+    type Output = Result<Option<V>, Error>;
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.inner.poll_inner(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready((Ok(None), _)) => Poll::Ready(Ok(None)),
+            Poll::Ready((Ok(Some(value)), chain)) => match value.try_into_same::<V>() {
+                Ok(typed) => Poll::Ready(Ok(Some(typed))),
+                Err(value) => {
+                    let chain = chain.expect("chain available");
+                    Poll::Ready(
+                        value
+                            .into_typed::<V>(&*chain.inv.bus.transcoder())
+                            .map(Some),
+                    )
+                }
+            },
+            Poll::Ready((Err(err), _)) => Poll::Ready(Err(err)),
+        }
+    }
+}
+
+fn remote_waterfall_owned(
+    chain: Arc<Chain>,
+    index: usize,
+    next: AsyncNext,
+) -> BoxFuture<'static, Result<Option<Value>, Error>> {
+    Box::pin(async move {
+        let inv = chain.inv.inv();
+        let Body::Remote(remote) = &chain.entries[index].body else {
+            unreachable!("remote_waterfall_owned called for non-remote entry");
+        };
+        remote_waterfall(&**remote, &inv, next).await
+    })
+}
+
+/// Call one entry in an async mode using a caller-owned pinned `InlineSlot`.
+pub(crate) async fn call_async_in_slot<'a, const METRICS: bool>(
     entry: &'a Entry,
     inv: &'a Inv<'a>,
-    next: Option<AsyncNext>,
-) -> BoxFuture<'a, Result<Option<Value>, Error>> {
+    mut next: Option<AsyncNext>,
+    mut slot: Pin<&mut InlineSlot<'a, Result<Option<Value>, Error>>>,
+) -> Result<Option<Value>, Error> {
     #[cfg(feature = "observability")]
     let sample = if METRICS {
         listener_sample(inv, entry)
     } else {
         None
     };
-    match &entry.body {
+    let out = match &entry.body {
         Body::Async(listener) => {
-            #[cfg(feature = "observability")]
-            let sample = sample;
-            Box::pin(async move {
-                let out = caught(
-                    CatchUnwind::new(async move { listener.call(&entry.ctx, inv, next).await })
-                        .await,
-                );
-                #[cfg(feature = "observability")]
-                if let Some(sample) = sample {
-                    sample.finish(outcome_of(out.is_ok()));
+            let mut started = false;
+            std::future::poll_fn(|cx| {
+                if !started {
+                    started = true;
+                    listener.start_in_slot(&entry.ctx, inv, next.take(), cx, slot.as_mut())
+                } else {
+                    slot.as_mut().poll_existing(cx)
                 }
-                out
             })
+            .await
         }
         Body::Sync(listener) => {
-            let out = catch_unwind(AssertUnwindSafe(|| listener.call(&entry.ctx, inv, None)))
-                .unwrap_or_else(|panic| Err(panic_error(panic)));
-            #[cfg(feature = "observability")]
-            if let Some(sample) = sample {
-                sample.finish(outcome_of(out.is_ok()));
-            }
-            Box::pin(std::future::ready(out))
+            catch_unwind(AssertUnwindSafe(|| listener.call(&entry.ctx, inv, None)))
+                .unwrap_or_else(|panic| Err(panic_error(panic)))
         }
         Body::Remote(remote) => match next {
-            None => {
-                #[cfg(feature = "observability")]
-                let sample = sample;
-                Box::pin(async move {
-                    let out = caught(
-                        CatchUnwind::new(async move {
-                            remote.call(RemoteCall { inv, next: None }).await
-                        })
-                        .await,
-                    );
-                    #[cfg(feature = "observability")]
-                    if let Some(sample) = sample {
-                        sample.finish(outcome_of(out.is_ok()));
-                    }
-                    out
-                })
-            }
-            Some(next) => {
-                #[cfg(feature = "observability")]
-                if let Some(sample) = sample {
-                    let out = remote_waterfall(&**remote, inv, next);
-                    return Box::pin(async move {
-                        let result = out.await;
-                        sample.finish(outcome_of(result.is_ok()));
-                        result
-                    });
-                }
-                remote_waterfall(&**remote, inv, next)
-            }
+            None => caught(
+                CatchUnwind::new(async move { remote.call(RemoteCall { inv, next: None }).await })
+                    .await,
+            ),
+            Some(next) => remote_waterfall(&**remote, inv, next).await,
         },
+    };
+    #[cfg(feature = "observability")]
+    if let Some(sample) = sample {
+        sample.finish(outcome_of(out.is_ok()));
     }
+    out
+}
+
+/// Call one entry in an async mode (used for detached remote `emit` tasks).
+pub(crate) async fn call_async<const METRICS: bool>(
+    entry: &Entry,
+    inv: &Inv<'_>,
+    next: Option<AsyncNext>,
+) -> Result<Option<Value>, Error> {
+    let slot = InlineSlot::new();
+    tokio::pin!(slot);
+    call_async_in_slot::<METRICS>(entry, inv, next, slot).await
 }
 
 type NextReply = tokio::sync::oneshot::Sender<Result<Option<Value>, Error>>;
@@ -460,7 +889,7 @@ fn remote_waterfall<'a>(
             called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             requests,
         };
-        let mut call = CatchUnwind::new(async move {
+        let call = CatchUnwind::new(async move {
             remote
                 .call(RemoteCall {
                     inv,
@@ -468,11 +897,12 @@ fn remote_waterfall<'a>(
                 })
                 .await
         });
+        tokio::pin!(call);
         let mut next = Some(next);
         let mut rest: Option<BoxFuture<'a, Result<Option<Value>, Error>>> = None;
         let mut reply: Option<NextReply> = None;
         let out = std::future::poll_fn(|cx| loop {
-            if let Poll::Ready(out) = Pin::new(&mut call).poll(cx) {
+            if let Poll::Ready(out) = call.as_mut().poll(cx) {
                 return Poll::Ready(out);
             }
             if let Some(running) = rest.as_mut() {
@@ -604,64 +1034,148 @@ pub(crate) fn call_sync<const METRICS: bool>(
 // ── modes ────────────────────────────────────────────────────────
 
 /// Collect `parallel`'s results: errors in registration order.
+/// Uses a single reused heap slot + per-owner `DispatchFlight` for listeners
+/// completing on first poll, allocating/spawning only when a call yields `Pending`.
 pub(crate) async fn run_parallel<const METRICS: bool>(
-    owned: Arc<OwnedInv>,
+    inv: &Inv<'_>,
+    payload: &Payload,
     entries: FastEntries,
     handle: &tokio::runtime::Handle,
 ) -> Result<(), Error> {
     let slice = entries.as_slice();
-    let mut results: Vec<(usize, Result<Option<Value>, Error>)> = Vec::with_capacity(slice.len());
+    let mut errors: Vec<(usize, Arc<ErrorKind>)> = Vec::new();
     let mut set = crate::sync::TaskSet::new();
+    let mut flight = DispatchFlight::new(inv.dispatch, slice.len());
+    let mut slot = ReusableSlot::new();
+    let mut remote_owned: Option<Arc<OwnedInv>> = None;
+
     for (index, entry) in slice.iter().enumerate() {
-        let Some(flight) = owned.bus.start_alone(entry) else {
-            continue;
-        };
-        let owned = owned.clone();
-        let entry = entry.clone();
-        let call = async move {
-            let _flight: CallFlight = flight;
-            let inv = owned.inv();
-            (index, call_async::<METRICS>(&entry, &inv, None).await)
-        };
-        match first_poll(call).await {
-            Started::Done(result) => results.push(result),
-            Started::Pending(rest) => {
-                set.spawn_on(rest, handle);
+        match &entry.body {
+            Body::Sync(listener) => {
+                if !inv.bus.start(entry, &mut flight) {
+                    continue;
+                }
+                if let Err(err) = call_sync_listener::<METRICS>(entry, &**listener, inv) {
+                    errors.push((index, err.shared()));
+                }
+            }
+            Body::Async(listener) => {
+                if !inv.bus.start(entry, &mut flight) {
+                    continue;
+                }
+                #[cfg(feature = "observability")]
+                let sample = if METRICS {
+                    inv.emitter.shared().instrument.metrics_arc().map(|m| {
+                        OwnedCallSample::start_listener(m, CodeSiteId::from_raw(entry.code_site))
+                    })
+                } else {
+                    None
+                };
+                let poll_res = std::future::poll_fn(|cx| {
+                    Poll::Ready(listener.start_in_heap(&entry.ctx, inv, None, cx, &mut slot))
+                })
+                .await;
+                match poll_res {
+                    SlotPoll::Done(res) => {
+                        #[cfg(feature = "observability")]
+                        if let Some(sample) = sample {
+                            sample.finish(outcome_of(res.is_ok()));
+                        }
+                        if let Err(err) = res {
+                            errors.push((index, err.shared()));
+                        }
+                    }
+                    SlotPoll::Pending(rest) => {
+                        let call_flight = CallFlight::begin(entry.owner.clone());
+                        set.spawn_on(
+                            async move {
+                                let _flight = call_flight;
+                                let res = rest.await;
+                                #[cfg(feature = "observability")]
+                                if let Some(sample) = sample {
+                                    sample.finish(outcome_of(res.is_ok()));
+                                }
+                                (index, res.err().map(Error::shared))
+                            },
+                            handle,
+                        );
+                    }
+                }
+            }
+            Body::Remote(_) => {
+                let Some(call_flight) = inv.bus.start_alone(entry) else {
+                    continue;
+                };
+                let owned = remote_owned
+                    .get_or_insert_with(|| {
+                        Arc::new(OwnedInv {
+                            bus: inv.bus.clone(),
+                            emitter: inv.emitter.clone(),
+                            name: inv.name.clone(),
+                            mode: inv.mode,
+                            payload: payload.clone(),
+                            dispatch: inv.dispatch,
+                            origin: inv.origin,
+                        })
+                    })
+                    .clone();
+                let entry = entry.clone();
+                let call = async move {
+                    let _flight = call_flight;
+                    let inv = owned.inv();
+                    (
+                        index,
+                        call_async::<METRICS>(&entry, &inv, None)
+                            .await
+                            .err()
+                            .map(Error::shared),
+                    )
+                };
+                match first_poll(call).await {
+                    Started::Done((idx, Some(err))) => errors.push((idx, err)),
+                    Started::Done((_, None)) => {}
+                    Started::Pending(rest) => {
+                        set.spawn_on(rest, handle);
+                    }
+                }
             }
         }
     }
+    drop(flight);
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok(result) => results.push(result),
-            Err(error) => results.push((usize::MAX, Err(error))),
+            Ok((idx, Some(err))) => errors.push((idx, err)),
+            Ok((_, None)) => {}
+            Err(error) => errors.push((usize::MAX, error.shared())),
         }
     }
-    results.sort_by_key(|(index, _)| *index);
-    let errors: Vec<Arc<ErrorKind>> = results
-        .into_iter()
-        .filter_map(|(_, result)| result.err().map(Error::shared))
-        .collect();
     if errors.is_empty() {
         Ok(())
     } else {
+        if errors.len() > 1 {
+            errors.sort_by_key(|(index, _)| *index);
+        }
+        let errors: Vec<Arc<ErrorKind>> = errors.into_iter().map(|(_, err)| err).collect();
         Err(ErrorKind::ListenersFailed {
-            name: owned.name.to_string(),
+            name: inv.name.to_string(),
             errors,
         }
         .into())
     }
 }
 
-pub(crate) async fn run_serial<const METRICS: bool>(
-    inv: &Inv<'_>,
-    entries: &[Arc<Entry>],
+pub(crate) async fn run_serial<'a, const METRICS: bool>(
+    inv: &'a Inv<'a>,
+    entries: &'a [Arc<Entry>],
 ) -> Result<Option<Value>, Error> {
     let mut flight = DispatchFlight::new(inv.dispatch, entries.len());
+    let slot = InlineSlot::new();
+    tokio::pin!(slot);
     for entry in entries {
         if !inv.bus.start(entry, &mut flight) {
             continue;
         }
-        let out = call_async::<METRICS>(entry, inv, None).await;
+        let out = call_async_in_slot::<METRICS>(entry, inv, None, slot.as_mut()).await;
         match out? {
             Some(value) if !value.is_no_result() => return Ok(Some(value)),
             _ => {}

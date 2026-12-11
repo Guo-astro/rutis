@@ -28,7 +28,7 @@ fn make_queued(bus: &EventBus, ctx: &Ctx, name: &EventName, seq: u64) -> QueuedE
         entries: Selected::from_vec(Vec::new()),
         batch: None,
         observed: false,
-        owned: Arc::new(OwnedInv {
+        owned: OwnedInv {
             bus: bus.clone(),
             emitter: ctx.clone(),
             name: name.clone(),
@@ -36,7 +36,7 @@ fn make_queued(bus: &EventBus, ctx: &Ctx, name: &EventName, seq: u64) -> QueuedE
             payload: Payload::new(Arc::new(Ping(seq as usize))),
             dispatch: seq,
             origin: None,
-        }),
+        },
         started: None,
     }
 }

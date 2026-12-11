@@ -12,10 +12,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use super::inline_future::{ReusableSlot, SlotPoll};
 use super::run::{self, filter_any, first_poll, FilterSpec, OwnedInv, Started};
 use super::snapshot::EventName;
-use super::table::{Body, DispatchFlight, Selected};
+use super::table::{Body, CallFlight, DispatchFlight, Selected};
 use super::{report_filter, EventBus};
+#[cfg(feature = "observability")]
+use crate::observability::{outcome_of, CodeSiteId, OwnedCallSample};
 use crate::BoxFuture;
 
 pub(crate) struct QueuedEmit {
@@ -23,7 +26,7 @@ pub(crate) struct QueuedEmit {
     pub entries: Selected,
     pub batch: Option<FilterSpec>,
     pub observed: bool,
-    pub owned: Arc<OwnedInv>,
+    pub owned: OwnedInv,
     pub started: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -271,6 +274,7 @@ pub(crate) fn spawn_worker(
     };
     let spawn_handle = handle.clone();
     crate::sync::spawn(&handle, async move {
+        let mut slot = ReusableSlot::new();
         loop {
             if guard.local_batch.is_empty() {
                 let has_more = {
@@ -347,57 +351,136 @@ pub(crate) fn spawn_worker(
             let listeners = before.len() + entries.base().len() + after.len();
             let mut flight = DispatchFlight::new(owned.dispatch, listeners);
             let mut ticket: Option<Arc<EmitTicket>> = None;
+            let mut remote_owned: Option<Arc<OwnedInv>> = None;
+            let inv = owned.inv();
 
             for entry in before.iter().chain(entries.base()).chain(after.iter()) {
-                if let Body::Sync(listener) = &entry.body {
-                    if !owned.bus.start(entry, &mut flight) {
-                        continue;
+                match &entry.body {
+                    Body::Sync(listener) => {
+                        if !owned.bus.start(entry, &mut flight) {
+                            continue;
+                        }
+                        let result = if observed {
+                            run::call_sync_listener::<true>(entry, &**listener, &inv)
+                        } else {
+                            run::call_sync_listener::<false>(entry, &**listener, &inv)
+                        };
+                        if let Err(error) = result {
+                            run::report_listener(&owned.emitter, &owned.name, entry, error);
+                        }
                     }
-                    let inv = owned.inv();
-                    let result = if observed {
-                        run::call_sync_listener::<true>(entry, &**listener, &inv)
-                    } else {
-                        run::call_sync_listener::<false>(entry, &**listener, &inv)
-                    };
-                    if let Err(error) = result {
-                        run::report_listener(&owned.emitter, &owned.name, entry, error);
-                    }
-                    continue;
-                }
-                let Some(call_flight) = owned.bus.start_alone(entry) else {
-                    continue;
-                };
-                let call: BoxFuture<'_, ()> = if observed {
-                    Box::pin(run::emit_call::<true>(
-                        owned.clone(),
-                        entry.clone(),
-                        call_flight,
-                        None,
-                    ))
-                } else {
-                    Box::pin(run::emit_call::<false>(
-                        owned.clone(),
-                        entry.clone(),
-                        call_flight,
-                        None,
-                    ))
-                };
-                if let Started::Pending(rest) = first_poll(call).await {
-                    let held = ticket
-                        .get_or_insert_with(|| {
-                            guard.current_seq = None;
-                            Arc::new(EmitTicket {
-                                bus: guard.bus.clone(),
-                                name: guard.name.clone(),
-                                queue: guard.queue.clone(),
-                                seq,
+                    Body::Async(listener) => {
+                        if !owned.bus.start(entry, &mut flight) {
+                            continue;
+                        }
+                        #[cfg(feature = "observability")]
+                        let sample = if observed {
+                            owned.emitter.shared().instrument.metrics_arc().map(|m| {
+                                OwnedCallSample::start_listener(
+                                    m,
+                                    CodeSiteId::from_raw(entry.code_site),
+                                )
                             })
+                        } else {
+                            None
+                        };
+                        let poll_res = std::future::poll_fn(|cx| {
+                            std::task::Poll::Ready(
+                                listener.start_in_heap(&entry.ctx, &inv, None, cx, &mut slot),
+                            )
                         })
-                        .clone();
-                    crate::sync::spawn(&spawn_handle, async move {
-                        let _ticket = held;
-                        rest.await;
-                    });
+                        .await;
+                        match poll_res {
+                            SlotPoll::Done(result) => {
+                                #[cfg(feature = "observability")]
+                                if let Some(sample) = sample {
+                                    sample.finish(outcome_of(result.is_ok()));
+                                }
+                                if let Err(error) = result {
+                                    run::report_listener(&owned.emitter, &owned.name, entry, error);
+                                }
+                            }
+                            SlotPoll::Pending(rest) => {
+                                let call_flight = CallFlight::begin(entry.owner.clone());
+                                let held = ticket
+                                    .get_or_insert_with(|| {
+                                        guard.current_seq = None;
+                                        Arc::new(EmitTicket {
+                                            bus: guard.bus.clone(),
+                                            name: guard.name.clone(),
+                                            queue: guard.queue.clone(),
+                                            seq,
+                                        })
+                                    })
+                                    .clone();
+                                let emitter = owned.emitter.clone();
+                                let name = owned.name.clone();
+                                let entry = entry.clone();
+                                crate::sync::spawn(&spawn_handle, async move {
+                                    let _flight = call_flight;
+                                    let _ticket = held;
+                                    let result = rest.await;
+                                    #[cfg(feature = "observability")]
+                                    if let Some(sample) = sample {
+                                        sample.finish(outcome_of(result.is_ok()));
+                                    }
+                                    if let Err(error) = result {
+                                        run::report_listener(&emitter, &name, &entry, error);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    Body::Remote(_) => {
+                        let Some(call_flight) = owned.bus.start_alone(entry) else {
+                            continue;
+                        };
+                        let shared_owned = remote_owned
+                            .get_or_insert_with(|| {
+                                Arc::new(OwnedInv {
+                                    bus: owned.bus.clone(),
+                                    emitter: owned.emitter.clone(),
+                                    name: owned.name.clone(),
+                                    mode: owned.mode,
+                                    payload: owned.payload.clone(),
+                                    dispatch: owned.dispatch,
+                                    origin: owned.origin,
+                                })
+                            })
+                            .clone();
+                        let call: BoxFuture<'_, ()> = if observed {
+                            Box::pin(run::emit_call::<true>(
+                                shared_owned,
+                                entry.clone(),
+                                call_flight,
+                                None,
+                            ))
+                        } else {
+                            Box::pin(run::emit_call::<false>(
+                                shared_owned,
+                                entry.clone(),
+                                call_flight,
+                                None,
+                            ))
+                        };
+                        if let Started::Pending(rest) = first_poll(call).await {
+                            let held = ticket
+                                .get_or_insert_with(|| {
+                                    guard.current_seq = None;
+                                    Arc::new(EmitTicket {
+                                        bus: guard.bus.clone(),
+                                        name: guard.name.clone(),
+                                        queue: guard.queue.clone(),
+                                        seq,
+                                    })
+                                })
+                                .clone();
+                            crate::sync::spawn(&spawn_handle, async move {
+                                let _ticket = held;
+                                rest.await;
+                            });
+                        }
+                    }
                 }
             }
             drop(flight);
