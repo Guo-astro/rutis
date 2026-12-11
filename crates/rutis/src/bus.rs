@@ -135,7 +135,8 @@ struct BusState {
     selected: Vec<SelectedHook>,
     watchers: Vec<(u64, Watcher)>,
     next_watcher: u64,
-    /// Per-name FIFO emit queues and their O(1) backlogs.
+    /// Per-name FIFO emit queues and their per-key backlogs (O(1) push, FIFO
+    /// complete, and single-key summary; O(log N) out-of-order complete).
     queues: HashMap<Arc<str>, Arc<KeyQueue>>,
     next_emit: u64,
 }
@@ -640,6 +641,10 @@ impl EventBus {
     }
 
     /// Accepted `emit`s whose calls have not all finished, per name.
+    ///
+    /// Returns in O(1) when no emits are active (`active_backlogs == 0`);
+    /// otherwise visits each active key in O(active names) using O(1)
+    /// per-key backlog summaries.
     pub(crate) fn backlogs(&self) -> Vec<crate::EventBacklog> {
         if self.core.active_backlogs.load(Ordering::Acquire) == 0 {
             return Vec::new();
@@ -1501,6 +1506,8 @@ mod catalog_sync_tests {
     }
 }
 
+#[cfg(test)]
+mod emit_queue_tests;
 #[cfg(test)]
 mod prop_tests;
 #[cfg(test)]

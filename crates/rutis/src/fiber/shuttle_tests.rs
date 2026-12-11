@@ -2373,30 +2373,199 @@ fn shuttle_dependency_withdrawal_stops_the_loading_consumer() {
 }
 
 // ---------------------------------------------------------------------------
-// Model 10: the emit chain (#622, `core/D31a`, `core/D31c`, `events/emit b`)
+// Model 10: the per-key emit queue (#622, `core/D31a`, `core/D31c`, `events/emit b`)
 
-/// The emit half of `bus.rs::BusState`: the table the dispatches select from,
-/// the tail of each name's chain, and the accepted emits that have not
-/// finished. `starting` is the model's own guard: the chain lets one emit of
-/// a name run its start loop at a time, which this catches if the tail wait is
-/// dropped.
+/// The emit half of `bus.rs::BusState`: the table the dispatches select from
+/// and the per-name FIFO queues (`KeyQueue`). `starting` is the model's own
+/// guard: the single drain worker runs one emit's start loop at a time, which
+/// this catches if two workers overlap on the same name.
 #[derive(Default)]
 struct EmitBus {
     table: Table,
-    /// `state.tails`: which emit of a name is last, and its generation.
-    tails: HashMap<Arc<str>, EmitTail>,
-    /// `state.backlog`: the accepted emits of a name whose calls are not all
-    /// finished.
-    backlog: HashMap<Arc<str>, HashSet<u64>>,
+    /// `state.queues`: per-name FIFO queue and backlog.
+    queues: HashMap<Arc<str>, Arc<ModelKeyQueue>>,
     next_emit: u64,
     starting: Option<u64>,
 }
 
-/// `bus.rs::Tail`: the tail the next emit of the name awaits, as a task the
-/// model's dispatch completes instead of a `JoinHandle`.
-struct EmitTail {
-    generation: u64,
-    task: Arc<TransitionTask>,
+struct ModelQueuedEmit {
+    seq: u64,
+    emitter: u64,
+    index: u64,
+    selected: Option<Selected>,
+    started: Arc<TransitionTask>,
+}
+
+struct ModelBacklogItem {
+    seq: u64,
+    done: bool,
+}
+
+/// Mirrors `bus::emit_queue::KeyQueueInner`.
+#[derive(Default)]
+struct ModelKeyQueueInner {
+    pending: VecDeque<ModelQueuedEmit>,
+    backlog: VecDeque<ModelBacklogItem>,
+    backlog_live: usize,
+    running: bool,
+}
+
+impl ModelKeyQueueInner {
+    fn push(&mut self, item: ModelQueuedEmit) -> bool {
+        let seq = item.seq;
+        self.pending.push_back(item);
+        self.backlog
+            .push_back(ModelBacklogItem { seq, done: false });
+        self.backlog_live += 1;
+        if !self.running {
+            self.running = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn complete_seq(&mut self, seq: u64) -> bool {
+        if let Some(front) = self.backlog.front() {
+            if front.seq == seq && !front.done {
+                self.backlog.pop_front();
+                self.backlog_live -= 1;
+                while self.backlog.front().is_some_and(|item| item.done) {
+                    self.backlog.pop_front();
+                }
+                return true;
+            }
+        }
+        if let Ok(idx) = self.backlog.binary_search_by_key(&seq, |item| item.seq) {
+            if !self.backlog[idx].done {
+                self.backlog[idx].done = true;
+                self.backlog_live -= 1;
+                while self.backlog.front().is_some_and(|item| item.done) {
+                    self.backlog.pop_front();
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_idle(&self) -> bool {
+        self.pending.is_empty() && self.backlog_live == 0 && !self.running
+    }
+}
+
+struct ModelKeyQueue {
+    inner: SyncMutex<ModelKeyQueueInner>,
+}
+
+impl ModelKeyQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: SyncMutex::new(ModelKeyQueueInner::default()),
+        })
+    }
+}
+
+fn retire_model_queue_locked(
+    bus: &mut EmitBus,
+    name: &Arc<str>,
+    queue: &Arc<ModelKeyQueue>,
+    inner: &ModelKeyQueueInner,
+) {
+    if inner.is_idle()
+        && bus
+            .queues
+            .get(name)
+            .is_some_and(|existing| Arc::ptr_eq(existing, queue))
+    {
+        bus.queues.remove(name);
+    }
+}
+
+/// Mirrors `bus::emit_queue::EmitTicket`: completes `seq` out of order when an
+/// async listener finishes, decrements `active_backlogs`, and retires the
+/// queue under strict `bus -> queue` lock order if idle.
+struct ModelEmitTicket {
+    model: Arc<EmitModel>,
+    queue: Arc<ModelKeyQueue>,
+    seq: u64,
+}
+
+impl Drop for ModelEmitTicket {
+    fn drop(&mut self) {
+        let maybe_retire = {
+            let mut inner = self.queue.inner.lock().unwrap();
+            if inner.complete_seq(self.seq) {
+                let prev = self.model.active_backlogs.fetch_sub(1, Ordering::Release);
+                assert!(prev >= 1, "active_backlogs underflowed on EmitTicket drop");
+            }
+            inner.is_idle()
+        };
+        if maybe_retire {
+            let mut bus = self.model.bus.lock().unwrap();
+            let inner = self.queue.inner.lock().unwrap();
+            retire_model_queue_locked(&mut bus, &self.model.name, &self.queue, &inner);
+        }
+    }
+}
+
+/// Mirrors `bus::emit_queue::WorkerGuard`.
+struct ModelWorkerGuard {
+    model: Arc<EmitModel>,
+    queue: Arc<ModelKeyQueue>,
+    local_batch: VecDeque<ModelQueuedEmit>,
+    current_seq: Option<u64>,
+    completed_seqs: Vec<u64>,
+    active: bool,
+}
+
+impl ModelWorkerGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ModelWorkerGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut bus = self.model.bus.lock().unwrap();
+        let mut inner = self.queue.inner.lock().unwrap();
+        let mut cleared = 0usize;
+        for seq in self.completed_seqs.drain(..) {
+            if inner.complete_seq(seq) {
+                cleared += 1;
+            }
+        }
+        if let Some(seq) = self.current_seq.take() {
+            if inner.complete_seq(seq) {
+                cleared += 1;
+            }
+        }
+        while let Some(item) = self.local_batch.pop_front() {
+            if inner.complete_seq(item.seq) {
+                cleared += 1;
+            }
+        }
+        while let Some(item) = inner.pending.pop_front() {
+            if inner.complete_seq(item.seq) {
+                cleared += 1;
+            }
+        }
+        inner.running = false;
+        if cleared > 0 {
+            let prev = self
+                .model
+                .active_backlogs
+                .fetch_sub(cleared, Ordering::Release);
+            assert!(
+                prev >= cleared,
+                "active_backlogs underflowed on WorkerGuard drop"
+            );
+        }
+        retire_model_queue_locked(&mut bus, &self.model.name, &self.queue, &inner);
+    }
 }
 
 /// A call one dispatch started: the emit's sequence, the emitter, and that
@@ -2410,13 +2579,19 @@ const EMIT_FROM_LISTENER: u64 = 2;
 struct EmitModel {
     name: Arc<str>,
     bus: SyncMutex<EmitBus>,
+    active_backlogs: ShuttleUsize,
     /// The calls each listener got, in start order.
     calls: SyncMutex<HashMap<u64, Vec<StartedCall>>>,
     /// The sequences whose start loop has finished.
     finished: SyncMutex<HashSet<u64>>,
     /// The listener that emits the name again from inside its body.
     re_emitter: AtomicU64,
+    /// The listener whose completion runs asynchronously out of order.
+    async_listener: AtomicU64,
     re_emitted: SyncMutex<bool>,
+    re_emit_task: SyncMutex<Option<Arc<TransitionTask>>>,
+    worker_handles: SyncMutex<Vec<thread::JoinHandle<()>>>,
+    async_handles: SyncMutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl EmitModel {
@@ -2432,151 +2607,213 @@ impl EmitModel {
         entry
     }
 
-    /// `EventBus::emit_erased`'s bookkeeping: select the listeners under the
-    /// state lock, append to the name's backlog, replace the tail, and start
-    /// the dispatch, which first waits for the tail it replaced. Returns the
-    /// emit's task, what the emitter's receiver waits on.
+    /// `EventBus::emit_erased_inner`'s bookkeeping: select listeners under
+    /// `bus`, enqueue into the name's `KeyQueue` under `bus -> queue`,
+    /// increment `active_backlogs`, and spawn the single drain worker when
+    /// `push` transitions `running` from `false` to `true`.
     fn emit(self: &Arc<Self>, emitter: u64, index: u64) -> Arc<TransitionTask> {
-        let (selected, seq, prev, generation, task) = {
+        let started = TransitionTask::new();
+        let (queue, need_spawn) = {
             let mut bus = self.bus.lock().unwrap();
-            // The list the emits of the name share, plus what was appended
-            // since it was built (#977, #980); `None` with no live listener.
             let selected = bus.table.shared(&self.name);
             bus.next_emit += 1;
             let seq = bus.next_emit;
-            bus.backlog
+            let queue = bus
+                .queues
                 .entry(self.name.clone())
-                .or_default()
-                .insert(seq);
-            let generation = bus
-                .tails
-                .get(&self.name)
-                .map_or(0, |tail| tail.generation + 1);
-            let prev = bus.tails.get(&self.name).map(|tail| tail.task.clone());
-            let task = TransitionTask::new();
-            bus.tails.insert(
-                self.name.clone(),
-                EmitTail {
-                    generation,
-                    task: task.clone(),
-                },
-            );
-            (selected, seq, prev, generation, task)
+                .or_insert_with(ModelKeyQueue::new)
+                .clone();
+            let spawn = {
+                let mut inner = queue.inner.lock().unwrap();
+                let spawn = inner.push(ModelQueuedEmit {
+                    seq,
+                    emitter,
+                    index,
+                    selected,
+                    started: started.clone(),
+                });
+                self.active_backlogs.fetch_add(1, Ordering::Release);
+                spawn
+            };
+            (queue, spawn)
         };
-        let this = self.clone();
-        // The kernel spawns the task while it holds the state, so the task's
-        // own steps start after the lock is released. The model starts its
-        // thread here, after the lock, and its first step is the tail wait.
-        let dispatch = task.clone();
-        thread::spawn(move || {
-            this.dispatch(emitter, index, seq, generation, prev, selected, dispatch)
-        });
-        task
+        if need_spawn {
+            let this = self.clone();
+            let handle = thread::spawn(move || this.run_worker(queue));
+            self.worker_handles.lock().unwrap().push(handle);
+        }
+        started
     }
 
-    /// One emit's task: the tail wait, then the start loop over the entries
-    /// the dispatch selected. A synchronous listener runs inline, as the
-    /// kernel's emit runs it (`run::call_sync_listener`).
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch(
-        self: Arc<Self>,
-        emitter: u64,
-        index: u64,
-        seq: u64,
-        generation: u64,
-        prev: Option<Arc<TransitionTask>>,
-        selected: Option<Selected>,
-        task: Arc<TransitionTask>,
-    ) {
-        // `prev.await`: every call of the name's previous emit started before
-        // any of this one does.
-        if let Some(prev) = prev {
-            let _ = block_on(join_task(&prev));
+    fn flush_completed(&self, queue: &ModelKeyQueue, completed: &mut Vec<u64>) {
+        if completed.is_empty() {
+            return;
         }
-        // `Selected::to_vec`: the list as it is when the dispatch starts, so an
-        // entry appended after the base list was built is called (#980), and
-        // one withdrawn in between is skipped by `Entry::start`.
-        let entries: Vec<Arc<Entry>> = selected
-            .map(|selected| selected.to_vec())
-            .unwrap_or_default();
-        {
-            let finished = self.finished.lock().unwrap();
-            assert!(
-                (1..seq).all(|earlier| finished.contains(&earlier)),
-                "emit {seq} of {} started its calls before an earlier emit finished",
-                self.name
-            );
-        }
-        {
-            let mut bus = self.bus.lock().unwrap();
-            assert!(
-                bus.starting.is_none(),
-                "two emits of {} were in their start loop at once",
-                self.name
-            );
-            bus.starting = Some(seq);
-        }
-        let mut called = Vec::new();
-        for entry in &entries {
-            let Some(flight) = entry.start() else {
-                continue;
-            };
-            called.push(entry.id);
-            {
-                let mut calls = self.calls.lock().unwrap();
-                let record = calls.entry(entry.id).or_default();
-                if let Some((last, _, _)) = record.last() {
-                    assert!(
-                        *last < seq,
-                        "listener {} started emit {seq} before the previous emit {last}",
-                        entry.id
-                    );
-                }
-                record.push((seq, emitter, index));
-            }
-            // A listener body is user code: it yields, and this one emits the
-            // name again from here.
-            switch_point();
-            if entry.id == self.re_emitter.load(Ordering::SeqCst) {
-                self.re_emit(seq);
-            }
-            drop(flight);
-        }
-        let planned: Vec<u64> = entries.iter().map(|entry| entry.id).collect();
-        assert_eq!(
-            called, planned,
-            "an emit of {} did not call every entry it selected once",
-            self.name
-        );
-        {
-            // `TailCleanup` and `EmitTicket`: the start loop is over, so the
-            // backlog record goes, and so does the tail while this dispatch is
-            // the name's last. A later emit that replaced the tail already
-            // holds this task as its `prev`.
-            let mut bus = self.bus.lock().unwrap();
-            bus.starting = None;
-            if let Some(list) = bus.backlog.get_mut(&self.name) {
-                list.remove(&seq);
-                if list.is_empty() {
-                    bus.backlog.remove(&self.name);
+        let count = {
+            let mut inner = queue.inner.lock().unwrap();
+            let mut count = 0usize;
+            for seq in completed.drain(..) {
+                if inner.complete_seq(seq) {
+                    count += 1;
                 }
             }
-            if bus
-                .tails
-                .get(&self.name)
-                .is_some_and(|tail| tail.generation == generation)
-            {
-                bus.tails.remove(&self.name);
-            }
+            count
+        };
+        if count > 0 {
+            let prev = self.active_backlogs.fetch_sub(count, Ordering::Release);
+            assert!(prev >= count, "active_backlogs underflowed on flush");
         }
-        self.finished.lock().unwrap().insert(seq);
-        // `drop(ticket)` and the `started` receiver: the emit's task is done.
-        task.complete(None);
+    }
+
+    /// Mirrors `emit_queue::spawn_worker`: drains queued emits for `self.name`
+    /// in strict FIFO order, retires the queue under `bus -> queue` when empty,
+    /// and re-checks `pending` under both locks to prevent lost wakes.
+    fn run_worker(self: Arc<Self>, queue: Arc<ModelKeyQueue>) {
+        let mut guard = ModelWorkerGuard {
+            model: self.clone(),
+            queue,
+            local_batch: VecDeque::new(),
+            current_seq: None,
+            completed_seqs: Vec::new(),
+            active: true,
+        };
+        loop {
+            if guard.local_batch.is_empty() {
+                let has_more = {
+                    let mut inner = guard.queue.inner.lock().unwrap();
+                    if !guard.completed_seqs.is_empty() {
+                        let mut count = 0usize;
+                        for seq in guard.completed_seqs.drain(..) {
+                            if inner.complete_seq(seq) {
+                                count += 1;
+                            }
+                        }
+                        if count > 0 {
+                            let prev = self.active_backlogs.fetch_sub(count, Ordering::Release);
+                            assert!(prev >= count, "active_backlogs underflowed on worker flush");
+                        }
+                    }
+                    if !inner.pending.is_empty() {
+                        std::mem::swap(&mut guard.local_batch, &mut inner.pending);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !has_more {
+                    // Yield between checking `queue` alone and acquiring `bus -> queue`
+                    // so concurrent emitters race against idle retirement.
+                    switch_point();
+                    let mut bus = self.bus.lock().unwrap();
+                    let mut inner = guard.queue.inner.lock().unwrap();
+                    if !inner.pending.is_empty() {
+                        std::mem::swap(&mut guard.local_batch, &mut inner.pending);
+                        drop(inner);
+                        drop(bus);
+                        continue;
+                    }
+                    inner.running = false;
+                    retire_model_queue_locked(&mut bus, &self.name, &guard.queue, &inner);
+                    drop(inner);
+                    drop(bus);
+                    guard.disarm();
+                    return;
+                }
+            }
+
+            let item = guard.local_batch.pop_front().expect("checked non-empty");
+            let seq = item.seq;
+            guard.current_seq = Some(seq);
+            let entries: Vec<Arc<Entry>> = item
+                .selected
+                .map(|selected| selected.to_vec())
+                .unwrap_or_default();
+            {
+                let finished = self.finished.lock().unwrap();
+                assert!(
+                    (1..seq).all(|earlier| finished.contains(&earlier)),
+                    "emit {seq} of {} started its calls before an earlier emit finished",
+                    self.name
+                );
+            }
+            {
+                let mut bus = self.bus.lock().unwrap();
+                assert!(
+                    bus.starting.is_none(),
+                    "two emits of {} were in their start loop at once",
+                    self.name
+                );
+                bus.starting = Some(seq);
+            }
+            let mut called = Vec::new();
+            let mut ticket: Option<Arc<ModelEmitTicket>> = None;
+            let async_id = self.async_listener.load(Ordering::SeqCst);
+            for entry in &entries {
+                let Some(flight) = entry.start() else {
+                    continue;
+                };
+                called.push(entry.id);
+                {
+                    let mut calls = self.calls.lock().unwrap();
+                    let record = calls.entry(entry.id).or_default();
+                    if let Some((last, _, _)) = record.last() {
+                        assert!(
+                            *last < seq,
+                            "listener {} started emit {seq} before the previous emit {last}",
+                            entry.id
+                        );
+                    }
+                    record.push((seq, item.emitter, item.index));
+                }
+                switch_point();
+                if entry.id == self.re_emitter.load(Ordering::SeqCst) {
+                    self.re_emit(seq);
+                }
+                if entry.id == async_id {
+                    let held = ticket
+                        .get_or_insert_with(|| {
+                            guard.current_seq = None;
+                            Arc::new(ModelEmitTicket {
+                                model: self.clone(),
+                                queue: guard.queue.clone(),
+                                seq,
+                            })
+                        })
+                        .clone();
+                    let handle = thread::spawn(move || {
+                        let _ticket = held;
+                        switch_point();
+                        drop(flight);
+                    });
+                    self.async_handles.lock().unwrap().push(handle);
+                } else {
+                    drop(flight);
+                }
+            }
+            let planned: Vec<u64> = entries.iter().map(|entry| entry.id).collect();
+            assert_eq!(
+                called, planned,
+                "an emit of {} did not call every entry it selected once",
+                self.name
+            );
+            {
+                let mut bus = self.bus.lock().unwrap();
+                bus.starting = None;
+            }
+            self.finished.lock().unwrap().insert(seq);
+            if let Some(held) = ticket {
+                drop(held);
+            } else {
+                guard.current_seq = None;
+                guard.completed_seqs.push(seq);
+                self.flush_completed(&guard.queue, &mut guard.completed_seqs);
+            }
+            item.started.complete(None);
+        }
     }
 
     /// A listener emitting the name it is called for (`core/D31c`): the emit
-    /// is queued behind the one whose start loop this call belongs to, and the
-    /// listener does not wait for it — the chain would wait for itself.
+    /// is queued onto the active `KeyQueue` without waiting for it.
     fn re_emit(self: &Arc<Self>, seq: u64) {
         if seq != 1 {
             return;
@@ -2588,34 +2825,43 @@ impl EmitModel {
             }
             *done = true;
         }
-        drop(self.emit(EMIT_FROM_LISTENER, 0));
+        let task = self.emit(EMIT_FROM_LISTENER, 0);
+        *self.re_emit_task.lock().unwrap() = Some(task);
+    }
+
+    fn drain_spawned_threads(&self) {
+        loop {
+            let async_handles: Vec<_> = self.async_handles.lock().unwrap().drain(..).collect();
+            let worker_handles: Vec<_> = self.worker_handles.lock().unwrap().drain(..).collect();
+            if async_handles.is_empty() && worker_handles.is_empty() {
+                break;
+            }
+            for handle in async_handles {
+                handle.join().unwrap();
+            }
+            for handle in worker_handles {
+                handle.join().unwrap();
+            }
+        }
     }
 }
 
-/// Model 10, the emit chain (#622, `core/D31a`, `core/D31c`, `events/emit b`):
-/// two emitters emit twice each while a third listener registers, and one
-/// listener emits the same name again from inside its body. Every emit's calls
-/// start after the previous emit's of that name did — for both emitters, in
-/// each emitter's own order — one start loop runs at a time, each dispatch
-/// calls exactly the entries it selected, once each, and the name ends with no
-/// tail and no backlog: nothing was left waiting.
+/// Model 10, the per-key emit queue (#622, `core/D31a`, `core/D31c`,
+/// `events/emit b`): two emitters emit twice each while a third listener
+/// registers, one listener emits the same name again from inside its body,
+/// and another listener completes asynchronously out of order via
+/// `ModelEmitTicket`. Every emit's calls start after the previous emit's of
+/// that name did — for both emitters, in each emitter's own order — one start
+/// loop runs at a time, each dispatch calls exactly the entries it selected,
+/// once each, and the name ends with no queue in `state.queues` and
+/// `active_backlogs == 0`.
 ///
 /// The model runs the kernel's `Table` (the shared list and the chains of what
 /// was appended since, #977/#980), `Selected`, `Entry`, `Entry::start` and
-/// `TransitionTask`/`join_task`. What is mirrored is `emit_erased`'s
-/// bookkeeping (selection, backlog, tail, generation) and the start loop,
-/// because the kernel's tail is a `tokio::JoinHandle` that only a running
-/// runtime completes; the model's tail is a task its dispatch thread completes,
-/// which the next emit joins. The kernel spawns while holding the state lock;
-/// the model starts its thread after it, so the thread's first step is the same
-/// tail wait.
-///
-/// Mutations this model catches: dropping the tail wait (`emit_erased`'s
-/// `prev.await`) makes an emit start its calls before the earlier one finished
-/// (`emit 2 of model::emit started its calls before an earlier emit finished`),
-/// and dispatching `Selected::base()` alone (dropping `chains()`, #980) leaves
-/// the listener registered after the shared list was built uncalled (`listener
-/// 3 was never called`).
+/// `TransitionTask`/`join_task`. What is mirrored is `emit_erased_inner` and
+/// `bus::emit_queue`'s `KeyQueue` (`push`, single drain worker with `bus ->
+/// queue` idle-retirement recheck, `EmitTicket` out-of-order `complete_seq`,
+/// `WorkerGuard`, and `active_backlogs`).
 #[test]
 fn shuttle_emit_chain_starts_calls_in_emission_order() {
     explore(|| {
@@ -2627,16 +2873,22 @@ fn shuttle_emit_chain_starts_calls_in_emission_order() {
         let model = Arc::new(EmitModel {
             name: Arc::from("model::emit"),
             bus: SyncMutex::new(EmitBus::default()),
+            active_backlogs: ShuttleUsize::new(0),
             calls: SyncMutex::new(HashMap::new()),
             finished: SyncMutex::new(HashSet::new()),
             re_emitter: AtomicU64::new(u64::MAX),
+            async_listener: AtomicU64::new(u64::MAX),
             re_emitted: SyncMutex::new(false),
+            re_emit_task: SyncMutex::new(None),
+            worker_handles: SyncMutex::new(Vec::new()),
+            async_handles: SyncMutex::new(Vec::new()),
         });
-        // The two listeners every emit sees; the first one emits the name
-        // again from inside its body.
+        // The two listeners every emit sees: the first re-emits the name from
+        // inside its body; the second finishes asynchronously out of order.
         let first = model.register(&ctx, &fiber);
         model.re_emitter.store(first.id, Ordering::SeqCst);
         let second = model.register(&ctx, &fiber);
+        model.async_listener.store(second.id, Ordering::SeqCst);
 
         // The list the name's emits share is built here, as the first emit
         // builds it and holds it (`table.shared` returns the `Selected` the
@@ -2675,27 +2927,25 @@ fn shuttle_emit_chain_starts_calls_in_emission_order() {
         for emitter in emitters {
             emitter.join().unwrap();
         }
-        // The listener's own emit was queued last: wait for the chain's tail.
-        let tail = model
-            .bus
+        let re_emit_task = model
+            .re_emit_task
             .lock()
             .unwrap()
-            .tails
-            .get(&model.name)
-            .map(|tail| tail.task.clone());
-        if let Some(tail) = tail {
-            assert!(block_on(join_task(&tail)).is_ok(), "an emit failed");
-        }
+            .clone()
+            .expect("listener re-emitted the name");
+        assert!(block_on(join_task(&re_emit_task)).is_ok(), "re-emit failed");
+        model.drain_spawned_threads();
 
         {
             let bus = model.bus.lock().unwrap();
-            assert!(bus.tails.is_empty(), "an emit chain was left behind");
-            assert!(
-                bus.backlog.is_empty(),
-                "an accepted emit was never finished"
-            );
+            assert!(bus.queues.is_empty(), "an emit queue was left behind");
             assert!(bus.starting.is_none(), "an emit is still in its start loop");
         }
+        assert_eq!(
+            model.active_backlogs.load(Ordering::Acquire),
+            0,
+            "an accepted emit was never finished"
+        );
         assert!(
             *model.re_emitted.lock().unwrap(),
             "the listener never emitted the name it was called for"

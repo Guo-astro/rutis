@@ -1,9 +1,11 @@
-//! Per-key FIFO emit queue and O(1) backlog tracking.
+//! Per-key FIFO emit queue and per-key backlog tracking.
 //!
 //! Each active event name runs at most one drain worker task that drains
 //! queued emits in strict FIFO order without spawning one task per emit.
-//! Backlog state stays O(1) for both push, FIFO completion, and diagnostics
-//! reads, while supporting out-of-order completion of spawned async listeners.
+//! Per-key backlog push, FIFO completion, and single-key summary reads are
+//! O(1), out-of-order completion of spawned async listeners is O(log N) in
+//! the key's live backlog length, and `EventBus::backlogs()` scans active
+//! keys in O(active names) (returning immediately in O(1) when empty).
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -60,7 +62,7 @@ impl KeyQueueInner {
 
     /// Mark `seq` finished in O(1) for FIFO completion, O(log N) out of order.
     /// Returns `true` if `seq` was live and transitioned to done.
-    fn complete_seq(&mut self, seq: u64) -> bool {
+    pub(crate) fn complete_seq(&mut self, seq: u64) -> bool {
         if let Some(front) = self.backlog.front() {
             if front.seq == seq && !front.done {
                 self.backlog.pop_front();
@@ -194,37 +196,43 @@ impl Drop for WorkerGuard {
         // Dropped without normal completion (e.g. runtime shut down before or
         // during polling): clear every unstarted emit and its backlog entry.
         // Lock order everywhere is `state -> queue`.
-        let mut state = self.bus.core.state.lock().unwrap();
-        let mut inner = self.queue.inner.lock().unwrap();
-        let mut cleared = 0usize;
-        for seq in self.completed_seqs.drain(..) {
-            if inner.complete_seq(seq) {
-                cleared += 1;
+        let mut dropped = Vec::new();
+        {
+            let mut state = self.bus.core.state.lock().unwrap();
+            let mut inner = self.queue.inner.lock().unwrap();
+            let mut cleared = 0usize;
+            for seq in self.completed_seqs.drain(..) {
+                if inner.complete_seq(seq) {
+                    cleared += 1;
+                }
             }
-        }
-        if let Some(seq) = self.current_seq.take() {
-            if inner.complete_seq(seq) {
-                cleared += 1;
+            if let Some(seq) = self.current_seq.take() {
+                if inner.complete_seq(seq) {
+                    cleared += 1;
+                }
             }
-        }
-        while let Some(item) = self.local_batch.pop_front() {
-            if inner.complete_seq(item.seq) {
-                cleared += 1;
+            while let Some(item) = self.local_batch.pop_front() {
+                if inner.complete_seq(item.seq) {
+                    cleared += 1;
+                }
+                dropped.push(item);
             }
-        }
-        while let Some(item) = inner.pending.pop_front() {
-            if inner.complete_seq(item.seq) {
-                cleared += 1;
+            while let Some(item) = inner.pending.pop_front() {
+                if inner.complete_seq(item.seq) {
+                    cleared += 1;
+                }
+                dropped.push(item);
             }
+            inner.running = false;
+            if cleared > 0 {
+                self.bus
+                    .core
+                    .active_backlogs
+                    .fetch_sub(cleared, Ordering::Release);
+            }
+            retire_locked(&mut state, &self.name, &self.queue, &inner);
         }
-        inner.running = false;
-        if cleared > 0 {
-            self.bus
-                .core
-                .active_backlogs
-                .fetch_sub(cleared, Ordering::Release);
-        }
-        retire_locked(&mut state, &self.name, &self.queue, &inner);
+        drop(dropped);
     }
 }
 
