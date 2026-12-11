@@ -13,6 +13,7 @@ use super::{
 use crate::bus::run::{
     AsyncNext, ErasedSyncTerminal, ErasedTerminal, FilterSpec, Inv, Keep, NoTerminal, SyncNext,
 };
+use crate::bus::snapshot::EventName;
 use crate::bus::table::Body;
 use crate::bus::Opts;
 use crate::ctx::Ctx;
@@ -72,7 +73,7 @@ where
 /// rest of a waterfall.
 pub struct Call<E: Event> {
     mode: Mode,
-    name: Arc<str>,
+    name: EventName,
     ctx: Ctx,
     next: Option<AsyncNext>,
     _event: PhantomData<fn() -> E>,
@@ -352,15 +353,18 @@ fn site_id(_: &Ctx, _: &'static std::panic::Location<'static>) -> u32 {
     0
 }
 
-fn name_of<E: Event>(event: &E, named: Option<&Arc<str>>) -> Result<Arc<str>, Error> {
+fn name_of<E: Event>(event: &E, named: Option<&Arc<str>>) -> Result<EventName, Error> {
     if let Some(name) = named {
-        return Ok(name.clone());
+        return Ok(EventName::Dynamic(name.clone()));
     }
     let name = event.name();
     if name.is_empty() {
-        return EventKey::<E>::of().checked_name();
+        return EventKey::<E>::of().checked_name().map(EventName::Dynamic);
     }
-    Ok(Arc::from(name))
+    if name.as_ptr() == E::NAME.as_ptr() && name.len() == E::NAME.len() {
+        return Ok(EventName::Static(E::NAME));
+    }
+    Ok(EventName::Dynamic(Arc::from(name)))
 }
 
 fn typed_value<V: serde::Serialize + serde::de::DeserializeOwned + Send + 'static>(

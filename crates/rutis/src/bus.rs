@@ -5,10 +5,11 @@ use crate::host::CtxHost;
 use crate::internal::CtxInternal;
 pub(crate) mod emit_queue;
 pub(crate) mod run;
+pub(crate) mod snapshot;
 pub(crate) mod table;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -16,10 +17,12 @@ use std::time::Instant;
 
 use emit_queue::{KeyQueue, QueuedEmit};
 
+use crate::hash::FxHashMap;
 use run::{
     filter_any, filter_each, filter_sync, run_bail, run_parallel, run_serial, AsyncNext,
     ErasedSyncTerminal, ErasedTerminal, FilterSpec, Inv, NoTerminal, OwnedInv, RawTerm, SyncNext,
 };
+use snapshot::{EventName, FastEntries, TableSnapshot};
 use table::{Body, DispatchFlight, Entry, Selected, Table};
 
 use crate::ctx::Ctx;
@@ -54,15 +57,17 @@ fn remote_site() -> u32 {
 /// timed. Empty dispatches return before this check, so their hot path has no
 /// observability branch at all.
 #[cfg(feature = "observability")]
-fn observe_selection(ctx: &Ctx) -> bool {
+fn observe_selection_if_live(ctx: &Ctx, entries: &[Arc<Entry>]) -> bool {
     match ctx.shared().metrics() {
         Some(metrics) => {
-            metrics.count(
-                OperationId::EventDispatch,
-                Phase::Selection,
-                SITE_EVENT_SELECTION,
-                OutcomeCode::Ok,
-            );
+            if entries.iter().any(|e| e.live()) {
+                metrics.count(
+                    OperationId::EventDispatch,
+                    Phase::Selection,
+                    SITE_EVENT_SELECTION,
+                    OutcomeCode::Ok,
+                );
+            }
             true
         }
         None => false,
@@ -70,7 +75,8 @@ fn observe_selection(ctx: &Ctx) -> bool {
 }
 
 #[cfg(not(feature = "observability"))]
-fn observe_selection(_: &Ctx) -> bool {
+#[inline]
+fn observe_selection_if_live(_: &Ctx, _: &[Arc<Entry>]) -> bool {
     false
 }
 
@@ -137,7 +143,7 @@ struct BusState {
     next_watcher: u64,
     /// Per-name FIFO emit queues and their per-key backlogs (O(1) push, FIFO
     /// complete, and single-key summary; O(log N) out-of-order complete).
-    queues: HashMap<Arc<str>, Arc<KeyQueue>>,
+    queues: FxHashMap<EventName, Arc<KeyQueue>>,
     next_emit: u64,
 }
 
@@ -208,6 +214,14 @@ struct BusCore {
     next_dispatch: AtomicU64,
     /// Total live accepted emits across all queues (fast O(1) empty check for diagnostics).
     active_backlogs: AtomicUsize,
+    /// Total registered listener entries in `table` (lock-free 0-listener fast path).
+    entry_count: AtomicUsize,
+    /// True when `snapshot` reflects `state.table`.
+    snapshot_valid: AtomicBool,
+    /// Immutable read snapshot of `state.table`. Lock order: `state -> snapshot`.
+    snapshot: RwLock<Option<Arc<TableSnapshot>>>,
+    #[cfg(feature = "testing")]
+    has_selected_hooks: AtomicBool,
 }
 
 /// The event bus of one root: one listener table for every mode.
@@ -261,6 +275,11 @@ impl EventBus {
                 warned: Mutex::default(),
                 next_dispatch: AtomicU64::new(1),
                 active_backlogs: AtomicUsize::new(0),
+                entry_count: AtomicUsize::new(0),
+                snapshot_valid: AtomicBool::new(false),
+                snapshot: RwLock::new(None),
+                #[cfg(feature = "testing")]
+                has_selected_hooks: AtomicBool::new(false),
             }),
         }
     }
@@ -370,12 +389,38 @@ impl EventBus {
 
     // ── registration ─────────────────────────────────────────────
 
+    /// Mark the read snapshot stale and release its retained entries.
+    /// Caller holds `self.core.state`.
+    fn invalidate_snapshot(&self, state: &BusState) {
+        self.core
+            .entry_count
+            .store(state.table.total_entries(), Ordering::Release);
+        if self.core.snapshot_valid.swap(false, Ordering::AcqRel) {
+            *self.core.snapshot.write().unwrap() = None;
+        }
+    }
+
+    #[inline]
+    fn has_testing_hooks(&self) -> bool {
+        #[cfg(feature = "testing")]
+        {
+            self.core.has_selected_hooks.load(Ordering::Acquire)
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            false
+        }
+    }
+
     /// Change the table under its lock; the watchers hear the changes after,
     /// in the order the changes were made, before this returns.
     fn change<R>(&self, f: impl FnOnce(&mut Table) -> (R, Vec<TableChange>)) -> R {
         let (out, seq) = {
             let mut state = self.core.state.lock().unwrap();
             let (out, changes) = f(&mut state.table);
+            if !changes.is_empty() {
+                self.invalidate_snapshot(&state);
+            }
             let seq = self.enqueue(&state, changes);
             (out, seq)
         };
@@ -509,6 +554,7 @@ impl EventBus {
                     code_site,
                 });
                 state.table.insert(entry.clone());
+                bus.invalidate_snapshot(&state);
                 *pending = bus.enqueue(&state, vec![TableChange::Added(entry.table_entry())]);
                 drop(state);
                 let bus = bus.clone();
@@ -670,6 +716,73 @@ impl EventBus {
 
     // ── dispatch ─────────────────────────────────────────────────
 
+    /// Fast read path for dispatches without filters or testing hooks:
+    /// lock-free when the bus has zero listeners; otherwise reads the
+    /// immutable `TableSnapshot` (pre-merged exact+prefix + O(len) trie).
+    #[cfg_attr(not(feature = "testing"), allow(unused_variables))]
+    fn snapshot_fast(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        mode: Mode,
+        event: &(dyn std::any::Any + Send + Sync),
+        opts: &mut Opts,
+    ) -> Result<FastEntries, Error> {
+        self.ensure_bus(ctx)?;
+        if !opts.framework && name.starts_with(RESERVED_PREFIX) {
+            return Err(ErrorKind::ReservedEvent {
+                name: name.to_owned(),
+            }
+            .into());
+        }
+        if !opts.framework {
+            self.check_mode(ctx, name, mode, opts.emitter.as_deref())?;
+        }
+        let has_hooks = self.has_testing_hooks();
+        if !has_hooks && self.core.entry_count.load(Ordering::Acquire) == 0 {
+            return Ok(FastEntries::Empty);
+        }
+        if !has_hooks && opts.filter.is_none() {
+            if self.core.snapshot_valid.load(Ordering::Acquire) {
+                let guard = self.core.snapshot.read().unwrap();
+                if let Some(snap) = guard.as_ref() {
+                    return Ok(snap.select(name));
+                }
+            }
+            let state = self.core.state.lock().unwrap();
+            let snap = {
+                let mut guard = self.core.snapshot.write().unwrap();
+                if self.core.snapshot_valid.load(Ordering::Acquire) {
+                    guard.clone().expect("valid snapshot exists")
+                } else {
+                    let built = TableSnapshot::build(&state.table);
+                    *guard = Some(built.clone());
+                    self.core.snapshot_valid.store(true, Ordering::Release);
+                    built
+                }
+            };
+            drop(state);
+            return Ok(snap.select(name));
+        }
+        let entries = {
+            let state = self.core.state.lock().unwrap();
+            let entries = state.table.select(name);
+            #[cfg(feature = "testing")]
+            let hooks = state.selected.clone();
+            drop(state);
+            #[cfg(feature = "testing")]
+            for hook in hooks {
+                hook(name, event);
+            }
+            entries
+        };
+        if entries.is_empty() {
+            Ok(FastEntries::Empty)
+        } else {
+            Ok(FastEntries::Owned(entries))
+        }
+    }
+
     /// §5.1 step 1, after the reserved-name and mode-catalog checks.
     fn snapshot(
         &self,
@@ -753,6 +866,7 @@ impl EventBus {
             .unwrap()
             .selected
             .push(Arc::new(hook));
+        self.core.has_selected_hooks.store(true, Ordering::Release);
     }
 
     /// Begin a call of `entry` in a dispatch (§5.1 step 3): `false` skips it,
@@ -804,7 +918,7 @@ impl EventBus {
     pub(crate) fn emit_erased(
         &self,
         ctx: &Ctx,
-        name: Arc<str>,
+        name: EventName,
         payload: Payload,
         opts: Opts,
     ) -> Result<tokio::sync::oneshot::Receiver<()>, Error> {
@@ -817,7 +931,7 @@ impl EventBus {
     pub(crate) fn emit_erased_detached(
         &self,
         ctx: &Ctx,
-        name: Arc<str>,
+        name: EventName,
         payload: Payload,
         opts: Opts,
     ) -> Result<(), Error> {
@@ -827,7 +941,7 @@ impl EventBus {
     fn emit_erased_inner(
         &self,
         ctx: &Ctx,
-        name: Arc<str>,
+        name: EventName,
         payload: Payload,
         mut opts: Opts,
         started: Option<tokio::sync::oneshot::Sender<()>>,
@@ -840,8 +954,8 @@ impl EventBus {
             Ok(())
         };
 
-        // Fast path: no filter — select and enqueue in a single `state` lock
-        // when no testing selection hooks are installed.
+        // Fast path: no filter — lock-free when empty, otherwise select and
+        // enqueue in a single `state` lock when no testing hooks are installed.
         if opts.filter.is_none() {
             self.ensure_bus(ctx)?;
             if !opts.framework && name.starts_with(RESERVED_PREFIX) {
@@ -853,14 +967,18 @@ impl EventBus {
             if !opts.framework {
                 self.check_mode(ctx, &name, Mode::Emit, opts.emitter.as_deref())?;
             }
+            let has_hooks = self.has_testing_hooks();
+            if !has_hooks && self.core.entry_count.load(Ordering::Acquire) == 0 {
+                return finish_empty(started);
+            }
             let mut state = self.core.state.lock().unwrap();
-            let selected = state.table.shared(&name);
+            let selected = state.table.shared_name(&name);
             #[cfg(feature = "testing")]
-            let hooks = state.selected.clone();
-            #[cfg(not(feature = "testing"))]
-            let has_hooks = false;
-            #[cfg(feature = "testing")]
-            let has_hooks = !hooks.is_empty();
+            let hooks = if has_hooks {
+                state.selected.clone()
+            } else {
+                Vec::new()
+            };
 
             if !has_hooks {
                 let Some(entries) = selected else {
@@ -881,11 +999,14 @@ impl EventBus {
                 });
                 state.next_emit += 1;
                 let seq = state.next_emit;
-                let queue = state
-                    .queues
-                    .entry(name.clone())
-                    .or_insert_with(KeyQueue::new)
-                    .clone();
+                let queue = match state.queues.get(name.as_str()) {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        let created = KeyQueue::new();
+                        state.queues.insert(name.clone(), created.clone());
+                        created
+                    }
+                };
                 let need_spawn = {
                     let mut inner = queue.inner.lock().unwrap();
                     let spawn = inner.push(
@@ -946,7 +1067,7 @@ impl EventBus {
     fn enqueue_emit(
         &self,
         ctx: &Ctx,
-        name: Arc<str>,
+        name: EventName,
         payload: Payload,
         opts: Opts,
         entries: Selected,
@@ -966,11 +1087,14 @@ impl EventBus {
         let mut state = self.core.state.lock().unwrap();
         state.next_emit += 1;
         let seq = state.next_emit;
-        let queue = state
-            .queues
-            .entry(name.clone())
-            .or_insert_with(KeyQueue::new)
-            .clone();
+        let queue = match state.queues.get(name.as_str()) {
+            Some(existing) => existing.clone(),
+            None => {
+                let created = KeyQueue::new();
+                state.queues.insert(name.clone(), created.clone());
+                created
+            }
+        };
         let need_spawn = {
             let mut inner = queue.inner.lock().unwrap();
             let spawn = inner.push(
@@ -997,18 +1121,22 @@ impl EventBus {
     pub(crate) fn parallel_erased<'a>(
         &self,
         ctx: &'a Ctx,
-        name: Arc<str>,
+        name: EventName,
         payload: Payload,
         mut opts: Opts,
     ) -> BoxFuture<'a, Result<(), Error>> {
         let bus = self.clone();
         Box::pin(async move {
-            let entries = bus.snapshot(ctx, &name, Mode::Parallel, &**payload.arc(), &mut opts)?;
-            let entries = filter_any(&name, entries, opts.filter.take()).await?;
+            let entries = if opts.filter.is_none() {
+                bus.snapshot_fast(ctx, &name, Mode::Parallel, &**payload.arc(), &mut opts)?
+            } else {
+                let raw = bus.snapshot(ctx, &name, Mode::Parallel, &**payload.arc(), &mut opts)?;
+                FastEntries::Owned(filter_any(&name, raw, opts.filter.take()).await?)
+            };
             if entries.is_empty() {
                 return Ok(());
             }
-            let observed = observe_selection(ctx);
+            let observed = observe_selection_if_live(ctx, &entries);
             let owned = Arc::new(OwnedInv {
                 bus: bus.clone(),
                 emitter: ctx.clone(),
@@ -1029,18 +1157,22 @@ impl EventBus {
     pub(crate) fn serial_erased<'a>(
         &self,
         ctx: &'a Ctx,
-        name: Arc<str>,
+        name: EventName,
         payload: Payload,
         mut opts: Opts,
     ) -> BoxFuture<'a, Result<Option<Value>, Error>> {
         let bus = self.clone();
         Box::pin(async move {
-            let entries = bus.snapshot(ctx, &name, Mode::Serial, &**payload.arc(), &mut opts)?;
-            let entries = filter_any(&name, entries, opts.filter.take()).await?;
+            let entries = if opts.filter.is_none() {
+                bus.snapshot_fast(ctx, &name, Mode::Serial, &**payload.arc(), &mut opts)?
+            } else {
+                let raw = bus.snapshot(ctx, &name, Mode::Serial, &**payload.arc(), &mut opts)?;
+                FastEntries::Owned(filter_any(&name, raw, opts.filter.take()).await?)
+            };
             if entries.is_empty() {
                 return Ok(None);
             }
-            let observed = observe_selection(ctx);
+            let observed = observe_selection_if_live(ctx, &entries);
             let inv = Inv {
                 bus: &bus,
                 emitter: ctx,
@@ -1061,21 +1193,31 @@ impl EventBus {
     pub(crate) fn waterfall_erased<'a>(
         &self,
         ctx: &'a Ctx,
-        name: Arc<str>,
+        name: EventName,
         payload: Payload,
         terminal: Box<dyn ErasedTerminal + Send>,
         mut opts: Opts,
     ) -> BoxFuture<'a, Result<Option<Value>, Error>> {
         let bus = self.clone();
         Box::pin(async move {
-            let entries = bus.snapshot(
-                ctx,
-                &name,
-                Mode::Waterfall,
-                payload.as_ref().as_any(),
-                &mut opts,
-            )?;
-            let entries = filter_any(&name, entries, opts.filter.take()).await?;
+            let entries = if opts.filter.is_none() {
+                bus.snapshot_fast(
+                    ctx,
+                    &name,
+                    Mode::Waterfall,
+                    payload.as_ref().as_any(),
+                    &mut opts,
+                )?
+            } else {
+                let raw = bus.snapshot(
+                    ctx,
+                    &name,
+                    Mode::Waterfall,
+                    payload.as_ref().as_any(),
+                    &mut opts,
+                )?;
+                FastEntries::Owned(filter_any(&name, raw, opts.filter.take()).await?)
+            };
             let dispatch = bus.dispatch_id();
             if entries.is_empty() {
                 // No listener: the terminal alone, with no chain to share.
@@ -1090,7 +1232,7 @@ impl EventBus {
                 };
                 return terminal.call(&inv).await;
             }
-            observe_selection(ctx);
+            observe_selection_if_live(ctx, &entries);
             let inv = OwnedInv {
                 bus,
                 emitter: ctx.clone(),
@@ -1107,17 +1249,21 @@ impl EventBus {
     pub(crate) fn bail_erased(
         &self,
         ctx: &Ctx,
-        name: Arc<str>,
+        name: EventName,
         event: PayloadRef<'_>,
         mut opts: Opts,
     ) -> Result<Option<Value>, Error> {
         ctx.registration_preflight()?;
-        let entries = self.snapshot(ctx, &name, Mode::Bail, event.as_any(), &mut opts)?;
-        let entries = filter_sync(&name, entries, opts.filter.take())?;
+        let entries = if opts.filter.is_none() {
+            self.snapshot_fast(ctx, &name, Mode::Bail, event.as_any(), &mut opts)?
+        } else {
+            let raw = self.snapshot(ctx, &name, Mode::Bail, event.as_any(), &mut opts)?;
+            FastEntries::Owned(filter_sync(&name, raw, opts.filter.take())?)
+        };
         if entries.is_empty() {
             return Ok(None);
         }
-        let observed = observe_selection(ctx);
+        let observed = observe_selection_if_live(ctx, &entries);
         let inv = Inv {
             bus: self,
             emitter: ctx,
@@ -1139,16 +1285,20 @@ impl EventBus {
     pub(crate) fn waterfall_sync_erased(
         &self,
         ctx: &Ctx,
-        name: Arc<str>,
+        name: EventName,
         event: PayloadRef<'_>,
         terminal: &dyn ErasedSyncTerminal,
         mut opts: Opts,
     ) -> Result<Option<Value>, Error> {
         ctx.registration_preflight()?;
-        let entries = self.snapshot(ctx, &name, Mode::Waterfall, event.as_any(), &mut opts)?;
-        let entries = filter_sync(&name, entries, opts.filter.take())?;
+        let entries = if opts.filter.is_none() {
+            self.snapshot_fast(ctx, &name, Mode::Waterfall, event.as_any(), &mut opts)?
+        } else {
+            let raw = self.snapshot(ctx, &name, Mode::Waterfall, event.as_any(), &mut opts)?;
+            FastEntries::Owned(filter_sync(&name, raw, opts.filter.take())?)
+        };
         if !entries.is_empty() {
-            observe_selection(ctx);
+            observe_selection_if_live(ctx, &entries);
         }
         let inv = Inv {
             bus: self,
@@ -1180,7 +1330,7 @@ impl EventBus {
             framework: true,
             ..Opts::default()
         };
-        self.emit_erased_detached(ctx, key.checked_name()?, Payload::new(event), opts)
+        self.emit_erased_detached(ctx, key.checked_event_name()?, Payload::new(event), opts)
     }
 
     // ── raw dispatch ─────────────────────────────────────────────
@@ -1203,7 +1353,7 @@ impl EventBus {
         mut d: Dispatch,
     ) -> BoxFuture<'a, Result<Option<Value>, Error>> {
         let opts = Self::raw_opts(&mut d);
-        let name: Arc<str> = Arc::from(d.name.as_str());
+        let name = EventName::Dynamic(Arc::from(d.name.as_str()));
         match d.mode {
             Mode::Emit => match self.emit_erased(ctx, name, d.payload, opts) {
                 Ok(started) => Box::pin(async move {
@@ -1241,7 +1391,7 @@ impl EventBus {
     /// Dispatch an erased event synchronously (`bail`).
     pub fn dispatch_sync(&self, ctx: &Ctx, mut d: Dispatch) -> Result<Option<Value>, Error> {
         let opts = Self::raw_opts(&mut d);
-        let name: Arc<str> = Arc::from(d.name.as_str());
+        let name = EventName::Dynamic(Arc::from(d.name.as_str()));
         match d.mode {
             Mode::Bail => self.bail_erased(ctx, name, d.payload.as_ref(), opts),
             mode => Err(ErrorKind::Validation {
@@ -1286,7 +1436,7 @@ impl EventBus {
                     name: call.name,
                 }));
             };
-            let name: Arc<str> = Arc::from(call.name.as_str());
+            let name = EventName::Dynamic(Arc::from(call.name.as_str()));
             let inv = Inv {
                 bus: &bus,
                 emitter: ctx,
@@ -1317,7 +1467,7 @@ impl EventBus {
                         dispatch: call.dispatch,
                         origin: call.origin,
                     };
-                    let next = AsyncNext::start(rest, Vec::new(), terminal);
+                    let next = AsyncNext::start(rest, FastEntries::Empty, terminal);
                     if observed {
                         run::call_async::<true>(&entry, &inv, Some(next)).await
                     } else {
@@ -1361,7 +1511,7 @@ impl EventBus {
             }
             .into());
         };
-        let name: Arc<str> = Arc::from(call.name.as_str());
+        let name = EventName::Dynamic(Arc::from(call.name.as_str()));
         let inv = Inv {
             bus: self,
             emitter: ctx,

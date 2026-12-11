@@ -21,7 +21,7 @@ use crate::{BoxFuture, DynPlugin, PluginFactory};
 
 mod state;
 
-pub(crate) use state::{Owner, NOT_LIVE};
+pub(crate) use state::{Owner, OwnerState, NOT_LIVE};
 
 /// The states of a fiber.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -766,8 +766,9 @@ impl FiberInner {
         self.stopped_error()
     }
 
+    #[inline]
     pub(crate) fn state(&self) -> FiberState {
-        self.transition.lock().unwrap().state
+        self.owner.fiber_state()
     }
 
     /// Whether a dispose of this (non-root) fiber is registered: its
@@ -881,12 +882,14 @@ impl FiberInner {
     fn set_state(&self, tr: &mut Trans, new: FiberState) {
         let old = tr.state;
         if old == new {
+            self.owner.publish_lifecycle(tr.generation, new);
             self.publish_live(tr);
             return;
         }
         #[cfg(test)]
         test_hooks::before_snapshot_send(self.id);
         tr.state = new;
+        self.owner.publish_lifecycle(tr.generation, new);
         self.publish_live(tr);
         tr.seq += 1;
         tr.status_queue.push(FiberStatusChanged {
@@ -1795,18 +1798,27 @@ fn spawn_fiber_inner(
     };
     let parent_fiber = parent_ctx.map(|p| p.weak_fiber());
 
+    let owner = Arc::new(Owner::new(!closed, closed, initial_live, initial));
     let this = Arc::new_cyclic(|weak: &Weak<FiberInner>| {
         let ctx = match parent_ctx {
             Some(parent) => Ctx::new_child(
                 shared.clone(),
                 parent,
                 weak.clone(),
+                owner.clone(),
                 None,
                 instance,
                 id,
                 closing.clone(),
             ),
-            None => Ctx::new_root(shared.clone(), weak.clone(), instance, id, closing.clone()),
+            None => Ctx::new_root(
+                shared.clone(),
+                weak.clone(),
+                owner.clone(),
+                instance,
+                id,
+                closing.clone(),
+            ),
         };
         FiberInner {
             id,
@@ -1844,7 +1856,7 @@ fn spawn_fiber_inner(
             intents_tx: tx.clone(),
             alive: crate::sync::AtomicBool::new(!closed),
             live_generation: std::sync::atomic::AtomicU64::new(initial_live),
-            owner: Arc::new(Owner::new(!closed, closed, initial_live)),
+            owner,
             provided: Mutex::new(Vec::new()),
             last_deps: Mutex::new(None),
             accesses: Mutex::new(Vec::new()),

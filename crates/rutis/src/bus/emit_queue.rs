@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::run::{self, filter_any, first_poll, FilterSpec, OwnedInv, Started};
+use super::snapshot::EventName;
 use super::table::{Body, DispatchFlight, Selected};
 use super::{report_filter, EventBus};
 use crate::BoxFuture;
@@ -124,7 +125,7 @@ impl KeyQueue {
 /// Holds an emit in its name's backlog until every spawned async call finishes.
 pub(crate) struct EmitTicket {
     bus: EventBus,
-    name: Arc<str>,
+    name: EventName,
     queue: Arc<KeyQueue>,
     seq: u64,
 }
@@ -149,24 +150,24 @@ impl Drop for EmitTicket {
 
 fn retire_locked(
     state: &mut super::BusState,
-    name: &Arc<str>,
+    name: &EventName,
     queue: &Arc<KeyQueue>,
     inner: &KeyQueueInner,
 ) {
     if inner.is_idle()
         && state
             .queues
-            .get(name)
+            .get(name.as_str())
             .is_some_and(|existing| Arc::ptr_eq(existing, queue))
     {
-        state.queues.remove(name);
+        state.queues.remove(name.as_str());
         if state.queues.capacity() > 64 && state.queues.len() * 4 < state.queues.capacity() {
             state.queues.shrink_to_fit();
         }
     }
 }
 
-fn retire_if_idle(bus: &EventBus, name: &Arc<str>, queue: &Arc<KeyQueue>) {
+fn retire_if_idle(bus: &EventBus, name: &EventName, queue: &Arc<KeyQueue>) {
     let mut state = bus.core.state.lock().unwrap();
     let inner = queue.inner.lock().unwrap();
     retire_locked(&mut state, name, queue, &inner);
@@ -174,7 +175,7 @@ fn retire_if_idle(bus: &EventBus, name: &Arc<str>, queue: &Arc<KeyQueue>) {
 
 struct WorkerGuard {
     bus: EventBus,
-    name: Arc<str>,
+    name: EventName,
     queue: Arc<KeyQueue>,
     local_batch: VecDeque<QueuedEmit>,
     current_seq: Option<u64>,
@@ -255,7 +256,7 @@ fn flush_completed(bus: &EventBus, queue: &KeyQueue, completed: &mut Vec<u64>) {
 
 pub(crate) fn spawn_worker(
     bus: EventBus,
-    name: Arc<str>,
+    name: EventName,
     queue: Arc<KeyQueue>,
     handle: tokio::runtime::Handle,
 ) {

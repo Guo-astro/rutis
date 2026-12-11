@@ -52,6 +52,7 @@ mod error;
 pub mod events;
 mod fiber;
 mod future;
+pub(crate) mod hash;
 pub mod host;
 mod instrument;
 pub mod internal;
