@@ -409,6 +409,13 @@ impl EventBus {
     }
 
     #[inline]
+    pub(crate) fn is_silent(&self) -> bool {
+        !self.has_testing_hooks()
+            && !self.core.has_catalog.load(Ordering::Acquire)
+            && self.core.entry_count.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
     fn has_testing_hooks(&self) -> bool {
         #[cfg(feature = "testing")]
         {

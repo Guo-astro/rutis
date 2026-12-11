@@ -81,6 +81,17 @@ enum EffectState {
     Done(Option<Arc<ErrorKind>>),
 }
 
+impl EffectState {
+    #[cfg(not(all(test, rutis_shuttle)))]
+    #[inline]
+    fn done_error(&self) -> Option<Arc<ErrorKind>> {
+        match self {
+            Self::Done(err) => err.clone(),
+            _ => None,
+        }
+    }
+}
+
 impl EffectRecord {
     pub(crate) fn from(
         effect: Effect,
@@ -115,15 +126,31 @@ impl EffectRecord {
         handle: &tokio::runtime::Handle,
     ) -> Result<(), Arc<ErrorKind>> {
         if let Some(mut cleanups) = self.claim() {
-            let this = self.clone();
-            let runner = handle.clone();
             #[cfg(feature = "observability")]
             let observer = self
                 .owner
                 .as_ref()
                 .and_then(Weak::upgrade)
                 .and_then(|fiber| fiber.ctx.shared().metrics().map(|_| fiber.ctx.clone()));
-            crate::sync::spawn(handle, async move {
+            if cleanups.is_empty() {
+                #[cfg(feature = "observability")]
+                if let Some(sample) = observer.as_ref().and_then(|ctx| {
+                    ctx.shared().metrics().map(|metrics| {
+                        metrics.start(
+                            OperationId::FiberLifecycle,
+                            Phase::Cleanup,
+                            SITE_FIBER_CLEANUP,
+                        )
+                    })
+                }) {
+                    sample.finish(outcome_of(true));
+                }
+                self.finish(None);
+                return Ok(());
+            }
+            let this = self.clone();
+            let runner = handle.clone();
+            let run_fut = async move {
                 #[cfg(feature = "observability")]
                 let sample = observer.as_ref().and_then(|ctx| {
                     ctx.shared().metrics().map(|metrics| {
@@ -142,7 +169,21 @@ impl EffectRecord {
                     sample.finish(outcome_of(err.is_none()));
                 }
                 this.finish(err);
-            });
+            };
+            #[cfg(all(test, rutis_shuttle))]
+            crate::sync::spawn(handle, run_fut);
+            #[cfg(not(all(test, rutis_shuttle)))]
+            match crate::bus::run::first_poll(run_fut).await {
+                crate::bus::run::Started::Done(()) => {
+                    return match self.st.lock().unwrap().done_error() {
+                        Some(e) => Err(e),
+                        None => Ok(()),
+                    };
+                }
+                crate::bus::run::Started::Pending(rest) => {
+                    crate::sync::spawn(handle, rest);
+                }
+            }
         }
         self.join().await
     }
@@ -202,7 +243,7 @@ impl EffectRecord {
 /// failing cleanup does not stop the rest.
 pub(crate) async fn run_cleanups(
     cleanups: &mut Vec<Cleanup>,
-    handle: &tokio::runtime::Handle,
+    _handle: &tokio::runtime::Handle,
 ) -> Option<Arc<ErrorKind>> {
     let mut errors: Vec<Error> = Vec::new();
     while let Some(cleanup) = cleanups.pop() {
@@ -212,7 +253,7 @@ pub(crate) async fn run_cleanups(
                 Err(p) => Err(panic_error(p)),
             },
             Cleanup::Async(f) => {
-                // 闭包调用本身也在任务边界内(评审 #7)
+                // 闭包调用本身也在 unwind 边界内(评审 #7)
                 let fut = match std::panic::catch_unwind(AssertUnwindSafe(f)) {
                     Ok(fut) => fut,
                     Err(p) => {
@@ -220,10 +261,10 @@ pub(crate) async fn run_cleanups(
                         continue;
                     }
                 };
-                let joined = crate::sync::spawn(handle, fut);
-                // 取消不是 panic:into_panic 在取消场景会二次 panic(评审 P2);
-                // 无论哪种,EffectRecord 都最终进 Done,不卡 Draining
-                joined.join().await.unwrap_or_else(Err)
+                match crate::events::CatchUnwind::new(fut).await {
+                    Ok(r) => r,
+                    Err(p) => Err(panic_error(p)),
+                }
             }
         };
         if let Err(e) = result {

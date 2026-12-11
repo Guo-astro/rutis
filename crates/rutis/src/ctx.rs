@@ -17,8 +17,9 @@ use crate::error::{
     default_sink, Error, ErrorKind, ErrorSink, ServiceReadError, ServiceReadFailure,
 };
 use crate::fiber::{
-    join_task, mark_subtree_lineage, publish_subtree_closing, spawn_fiber, DisposeWaitError,
-    FiberInner, FiberState, FiberView, Intent, Owner, OwnerState, PluginId, TransitionTask,
+    join_task, mark_subtree_lineage, publish_subtree_closing, spawn_fiber, spawn_fiber_deferred,
+    DisposeWaitError, FiberInner, FiberState, FiberView, Intent, Owner, OwnerState, PluginId,
+    TransitionTask,
 };
 use crate::host::CtxHost;
 use crate::instrument::InstrumentMode;
@@ -252,11 +253,16 @@ impl Ctx {
         self.0.fiber.clone()
     }
 
+    #[cfg(all(test, rutis_shuttle))]
     pub(crate) fn for_generation(&self, generation: u64) -> Self {
         self.for_generation_with_token(generation, self.cancellation_token())
     }
 
-    fn for_generation_with_token(&self, generation: u64, token: CancellationToken) -> Self {
+    pub(crate) fn for_generation_with_token(
+        &self,
+        generation: u64,
+        token: CancellationToken,
+    ) -> Self {
         Self(Arc::new(CtxInner {
             shared: self.0.shared.clone(),
             parent: self.0.parent.clone(),
@@ -1116,7 +1122,7 @@ impl Ctx {
         let event_scope = scope.clone();
         let shared = self.0.shared.clone();
         let named = self.key_name(&key);
-        let label = format!("service provide: {}", key.describe());
+        let label = String::new();
         let inserted = Arc::new(Mutex::new(None));
         let inserted_slot = inserted.clone();
         let announced = Arc::new(Mutex::new(None));
@@ -1313,7 +1319,7 @@ impl Ctx {
         }
         let record = EffectRecord::from(
             make(),
-            format!("plugin mount: {} #{}", child.name, child.id.0),
+            String::new(),
             crate::effect::Origin::Mount,
             self.0.fiber.clone(),
         );
@@ -1399,8 +1405,9 @@ impl Ctx {
         // A copy of a plugin definition is recorded as it mounts, so it ends
         // with the definition's origin even while it waits for dependencies.
         let copy = crate::definition::copy_of(&p);
-        let fiber = spawn_fiber(&self.0.shared, Some(self), Some(Arc::new(p)), false);
-        let view = self.mount_fiber(fiber);
+        let (fiber, rx) =
+            spawn_fiber_deferred(&self.0.shared, Some(self), Some(Arc::new(p)), false);
+        let view = self.mount_fiber(fiber, rx);
         if let Some(definition) = copy {
             definition.mounted(&view);
         }
@@ -1477,7 +1484,11 @@ impl Ctx {
     /// Finishes mounting: registers the cascading dispose and posts the first
     /// load. If the parent is no longer active, the child is disposed and never
     /// loads.
-    fn mount_fiber(&self, fiber: std::sync::Arc<crate::fiber::FiberInner>) -> FiberView {
+    fn mount_fiber(
+        &self,
+        fiber: std::sync::Arc<crate::fiber::FiberInner>,
+        rx: Option<tokio::sync::mpsc::UnboundedReceiver<Intent>>,
+    ) -> FiberView {
         let view = FiberView::from_inner(fiber.clone());
         if !fiber.alive.load(Ordering::SeqCst) {
             return view;
@@ -1489,22 +1500,25 @@ impl Ctx {
                 let child = child.clone();
                 let sink = sink.clone();
                 Box::pin(async move {
-                    let closing_task = {
-                        let _admission = child.inner.ctx.shared().admission.lock().unwrap();
-                        child.inner.shutdown_inner.lock().unwrap().clone()
-                    };
-                    if let Some(task) = closing_task {
-                        // Wait for the child's own cleanup, not its public
-                        // shutdown result: the latter waits for this mount to
-                        // detach and would form a parent/child cycle.
-                        let _ = join_task(&task).await;
-                        return Ok(());
+                    if child.inner.closing.load(Ordering::SeqCst) {
+                        let closing_task = {
+                            let _admission = child.inner.ctx.shared().admission.lock().unwrap();
+                            child.inner.shutdown_inner.lock().unwrap().clone()
+                        };
+                        if let Some(task) = closing_task {
+                            // Wait for the child's own cleanup, not its public
+                            // shutdown result: the latter waits for this mount to
+                            // detach and would form a parent/child cycle.
+                            let _ = join_task(&task).await;
+                            return Ok(());
+                        }
                     }
                     // 级联 dispose:parent 卸载时子尚未处置,错误仅经 sink 可见;
                     // 子已 Disposed(调用方已从 dispose() 收到同一错误)则不再
                     // 重复上报——0.2.1 子终态退出也会 drain 本记录
-                    let delivered = matches!(child.state().state, FiberState::Disposed);
-                    if let Err(e) = child.dispose().await {
+                    let delivered = child.inner.state() == FiberState::Disposed;
+                    let task = child.register_unconditional_dispose();
+                    if let Err(e) = join_task(&task).await {
                         if !delivered {
                             sink(e);
                         }
@@ -1532,6 +1546,9 @@ impl Ctx {
                     fiber.post(Intent::Dispose);
                 }
             }
+        }
+        if let Some(rx) = rx {
+            fiber.start_driver(rx);
         }
         view
     }
@@ -1857,9 +1874,14 @@ impl crate::host::CtxHost for Ctx {
         factory: impl PluginFactory<C>,
         config: C,
     ) -> FiberView {
-        let fiber =
-            crate::fiber::spawn_factory_fiber(&self.0.shared, Some(self), factory, config, false);
-        self.mount_fiber(fiber)
+        let (fiber, rx) = crate::fiber::spawn_factory_fiber_deferred(
+            &self.0.shared,
+            Some(self),
+            factory,
+            config,
+            false,
+        );
+        self.mount_fiber(fiber, rx)
     }
 
     fn dispose_self(&self) -> Result<(), Error> {
@@ -2177,7 +2199,7 @@ mod tests {
             false,
         );
         let root_shutdown = ctx.shutdown();
-        let child = ctx.mount_fiber(fiber);
+        let child = ctx.mount_fiber(fiber, None);
         root_shutdown.await.unwrap();
         child.shutdown().await.unwrap();
         assert_eq!(applies.load(Ordering::SeqCst), 0);
