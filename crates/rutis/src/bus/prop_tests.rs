@@ -41,6 +41,7 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
 
 use super::run::{self, AsyncNext, ErasedSyncTerminal, ErasedTerminal, Inv, SyncNext};
+use super::snapshot::EventName;
 use super::{Body, EventBus, Opts};
 use crate::ctx::Ctx;
 use crate::error::{panic_error, Error, ErrorKind};
@@ -832,9 +833,9 @@ impl Harness {
         let opts = self.opts();
         match spec.mode {
             DispatchMode::Emit => {
-                let started = self
-                    .bus
-                    .emit_erased(&self.root, Arc::from(NAME), payload, opts)?;
+                let started =
+                    self.bus
+                        .emit_erased(&self.root, EventName::Static(NAME), payload, opts)?;
                 let _ = started.await;
                 // The emit starts its calls in a task of its own; its
                 // backlog entry goes when every call of it started.
@@ -844,12 +845,12 @@ impl Harness {
             }
             DispatchMode::Parallel => self
                 .bus
-                .parallel_erased(&self.root, Arc::from(NAME), payload, opts)
+                .parallel_erased(&self.root, EventName::Static(NAME), payload, opts)
                 .await
                 .map(|()| None),
             DispatchMode::Serial => {
                 self.bus
-                    .serial_erased(&self.root, Arc::from(NAME), payload, opts)
+                    .serial_erased(&self.root, EventName::Static(NAME), payload, opts)
                     .await
             }
             DispatchMode::Waterfall => {
@@ -859,7 +860,7 @@ impl Harness {
                     calls: self.terminal_calls.clone(),
                 });
                 self.bus
-                    .waterfall_erased(&self.root, Arc::from(NAME), payload, terminal, opts)
+                    .waterfall_erased(&self.root, EventName::Static(NAME), payload, terminal, opts)
                     .await
             }
             DispatchMode::WaterfallSync => {
@@ -870,7 +871,7 @@ impl Harness {
                 };
                 self.bus.waterfall_sync_erased(
                     &self.root,
-                    Arc::from(NAME),
+                    EventName::Static(NAME),
                     payload.as_ref(),
                     &terminal,
                     opts,
@@ -878,7 +879,7 @@ impl Harness {
             }
             DispatchMode::Bail => {
                 self.bus
-                    .bail_erased(&self.root, Arc::from(NAME), payload.as_ref(), opts)
+                    .bail_erased(&self.root, EventName::Static(NAME), payload.as_ref(), opts)
             }
         }
     }

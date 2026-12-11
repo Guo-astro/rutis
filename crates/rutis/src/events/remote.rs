@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use super::{EventOptions, ListenerInfo, ListenerKind, Mode, PayloadRef, Value};
 use crate::bus::run::Inv;
+use crate::bus::snapshot::EventName;
 use crate::error::NextMisuse;
 use crate::{BoxFuture, Ctx, Error};
 
@@ -57,7 +58,7 @@ pub struct RemoteCall<'a> {
 impl<'a> RemoteCall<'a> {
     /// The dispatched name (for a prefix entry, the full name).
     pub fn name(&self) -> &'a str {
-        self.inv.name
+        self.inv.name.as_str()
     }
     pub fn mode(&self) -> Mode {
         self.inv.mode
@@ -90,7 +91,7 @@ pub struct RemoteSyncCall<'a> {
 
 impl<'a> RemoteSyncCall<'a> {
     pub fn name(&self) -> &'a str {
-        self.inv.name
+        self.inv.name.as_str()
     }
     pub fn mode(&self) -> Mode {
         self.inv.mode
@@ -117,7 +118,7 @@ type NextReply = tokio::sync::oneshot::Sender<Result<Option<Value>, Error>>;
 /// does a call after the entry's call ended or the dispatch was cancelled.
 #[derive(Clone)]
 pub struct RemoteNext {
-    pub(crate) name: Arc<str>,
+    pub(crate) name: EventName,
     pub(crate) called: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) requests: tokio::sync::mpsc::UnboundedSender<NextReply>,
 }

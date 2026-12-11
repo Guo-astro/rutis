@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
+use super::snapshot::{EventName, FastEntries};
 use super::table::{Body, CallFlight, DispatchFlight, Entry};
 use super::EventBus;
 use crate::ctx::Ctx;
@@ -25,7 +26,7 @@ use crate::BoxFuture;
 pub(crate) struct Inv<'a> {
     pub bus: &'a EventBus,
     pub emitter: &'a Ctx,
-    pub name: &'a Arc<str>,
+    pub name: &'a EventName,
     pub mode: Mode,
     pub event: PayloadRef<'a>,
     pub dispatch: u64,
@@ -37,7 +38,7 @@ pub(crate) struct Inv<'a> {
 pub(crate) struct OwnedInv {
     pub bus: EventBus,
     pub emitter: Ctx,
-    pub name: Arc<str>,
+    pub name: EventName,
     pub mode: Mode,
     pub payload: Payload,
     pub dispatch: u64,
@@ -233,7 +234,7 @@ impl ErasedTerminal for RawTerm {
 /// `next` itself and runs the rest of the chain from there.
 pub(crate) struct Chain {
     inv: OwnedInv,
-    entries: Vec<Arc<Entry>>,
+    entries: FastEntries,
     terminal: Box<dyn ErasedTerminal + Send>,
     /// Slot `i`: the call that holds the `next` starting at entry `i` has
     /// ended, so that `next` is `Ended` (as when its waterfall was over).
@@ -283,7 +284,7 @@ impl AsyncNext {
     /// The whole chain: `entries`, then `terminal`.
     pub fn start(
         inv: OwnedInv,
-        entries: Vec<Arc<Entry>>,
+        entries: FastEntries,
         terminal: Box<dyn ErasedTerminal + Send>,
     ) -> Self {
         let ended = Ended::new(entries.len() + 1);
@@ -605,16 +606,18 @@ pub(crate) fn call_sync<const METRICS: bool>(
 /// Collect `parallel`'s results: errors in registration order.
 pub(crate) async fn run_parallel<const METRICS: bool>(
     owned: Arc<OwnedInv>,
-    entries: Vec<Arc<Entry>>,
+    entries: FastEntries,
     handle: &tokio::runtime::Handle,
 ) -> Result<(), Error> {
-    let mut results: Vec<(usize, Result<Option<Value>, Error>)> = Vec::new();
+    let slice = entries.as_slice();
+    let mut results: Vec<(usize, Result<Option<Value>, Error>)> = Vec::with_capacity(slice.len());
     let mut set = crate::sync::TaskSet::new();
-    for (index, entry) in entries.into_iter().enumerate() {
-        let Some(flight) = owned.bus.start_alone(&entry) else {
+    for (index, entry) in slice.iter().enumerate() {
+        let Some(flight) = owned.bus.start_alone(entry) else {
             continue;
         };
         let owned = owned.clone();
+        let entry = entry.clone();
         let call = async move {
             let _flight: CallFlight = flight;
             let inv = owned.inv();

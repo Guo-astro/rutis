@@ -128,6 +128,7 @@ use super::{
     NextState, PluginId, TransitionTask, NOT_LIVE,
 };
 use crate::bus::run::{Inv, SyncNext};
+use crate::bus::snapshot::EventName;
 use crate::bus::table::{Body, Entry, Selected, Table};
 use crate::effect::{run_cleanups, Cleanup, Effect, EffectRecord, Origin};
 use crate::error::{aggregate_arcs, Error, ErrorKind, ErrorSink};
@@ -2383,7 +2384,7 @@ fn shuttle_dependency_withdrawal_stops_the_loading_consumer() {
 struct EmitBus {
     table: Table,
     /// `state.queues`: per-name FIFO queue and backlog.
-    queues: HashMap<Arc<str>, Arc<ModelKeyQueue>>,
+    queues: HashMap<EventName, Arc<ModelKeyQueue>>,
     next_emit: u64,
     starting: Option<u64>,
 }
@@ -2468,7 +2469,7 @@ impl ModelKeyQueue {
 
 fn retire_model_queue_locked(
     bus: &mut EmitBus,
-    name: &Arc<str>,
+    name: &EventName,
     queue: &Arc<ModelKeyQueue>,
     inner: &ModelKeyQueueInner,
 ) {
@@ -2577,7 +2578,7 @@ type StartedCall = (u64, u64, u64);
 const EMIT_FROM_LISTENER: u64 = 2;
 
 struct EmitModel {
-    name: Arc<str>,
+    name: EventName,
     bus: SyncMutex<EmitBus>,
     active_backlogs: ShuttleUsize,
     /// The calls each listener got, in start order.
@@ -2615,7 +2616,7 @@ impl EmitModel {
         let started = TransitionTask::new();
         let (queue, need_spawn) = {
             let mut bus = self.bus.lock().unwrap();
-            let selected = bus.table.shared(&self.name);
+            let selected = bus.table.shared_name(&self.name);
             bus.next_emit += 1;
             let seq = bus.next_emit;
             let queue = bus
@@ -2871,7 +2872,7 @@ fn shuttle_emit_chain_starts_calls_in_emission_order() {
         let ctx = Ctx::root_with(runtime.handle().clone());
         let fiber = ctx.root_view().expect("the root view").inner.clone();
         let model = Arc::new(EmitModel {
-            name: Arc::from("model::emit"),
+            name: EventName::Static("model::emit"),
             bus: SyncMutex::new(EmitBus::default()),
             active_backlogs: ShuttleUsize::new(0),
             calls: SyncMutex::new(HashMap::new()),
@@ -2891,10 +2892,10 @@ fn shuttle_emit_chain_starts_calls_in_emission_order() {
         model.async_listener.store(second.id, Ordering::SeqCst);
 
         // The list the name's emits share is built here, as the first emit
-        // builds it and holds it (`table.shared` returns the `Selected` the
-        // emit's task keeps): a listener registered after this reaches the
+        // builds it and holds it (`table.shared_name` returns the `Selected`
+        // the emit's task keeps): a listener registered after this reaches the
         // emits through `Selected::chains` only (#980).
-        let _priming = model.bus.lock().unwrap().table.shared(&model.name);
+        let _priming = model.bus.lock().unwrap().table.shared_name(&model.name);
         let late = model.register(&ctx, &fiber);
         // And one registered while the emits are being queued: it may land
         // after some dispatch took its list, so only its order is asserted.
@@ -3318,8 +3319,8 @@ fn shuttle_table_watcher_hears_each_change_once_in_order() {
                     switch_point();
                     let selected = {
                         let mut state = model.state.lock().unwrap();
-                        let name: Arc<str> = Arc::from(name.as_str());
-                        state.table.shared(&name)
+                        let name = EventName::Dynamic(Arc::from(name.as_str()));
+                        state.table.shared_name(&name)
                     };
                     let Some(selected) = selected else {
                         continue;

@@ -2,14 +2,17 @@
 //! with its position and descriptor.
 
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use super::snapshot::EventName;
 use crate::ctx::Ctx;
 use crate::events::{
     ErasedAsync, ErasedSync, ListenerInfo, ListenerKind, RemoteListener, TableEntry,
 };
 use crate::fiber::Owner;
+use crate::hash::FxHashMap;
 
 pub(crate) enum Body {
     Async(Arc<dyn ErasedAsync>),
@@ -143,26 +146,30 @@ pub(crate) struct DispatchFlight<'a> {
     /// This dispatch's id ([`super::EventBus::dispatch_id`]): an owner it
     /// already counted is not counted again.
     dispatch: u64,
-    /// The owners counted, borrowed from the entries the dispatch calls: the
-    /// entries outlive the flight, so the list is pointers, not `Arc`s, and a
-    /// dispatch that calls one listener of an owner adds nothing to the
-    /// owner's strong count (#1126).
-    owners: Vec<&'a Owner>,
+    /// Inline storage for the first 4 distinct owners (zero heap allocation on
+    /// the common path).
+    inline: [Option<&'a Owner>; 4],
+    inline_len: usize,
+    /// Overflow storage when a dispatch touches more than 4 distinct owners.
+    overflow: Vec<&'a Owner>,
 }
 
 impl<'a> DispatchFlight<'a> {
-    /// A dispatch over `entries` listeners: at most that many owners, since
-    /// each is counted once.
-    pub fn new(dispatch: u64, entries: usize) -> Self {
+    /// A dispatch over `entries` listeners: inline for up to 4 distinct owners.
+    #[inline]
+    pub fn new(dispatch: u64, _entries: usize) -> Self {
         Self {
             dispatch,
-            owners: Vec::with_capacity(entries),
+            inline: [None; 4],
+            inline_len: 0,
+            overflow: Vec::new(),
         }
     }
 
     /// `true` when `entry` may be called: the owner is counted for this
     /// dispatch, and its state word admits the entry's generation. `false`:
     /// the entry is skipped, and nothing stays counted for it.
+    #[inline]
     pub fn admit(&mut self, entry: &'a Entry) -> bool {
         let owner = &*entry.owner;
         // Count before the state is read: an unload's wait that did not see
@@ -176,7 +183,12 @@ impl<'a> DispatchFlight<'a> {
         }
         if entry.live() {
             if counted {
-                self.owners.push(owner);
+                if self.inline_len < self.inline.len() {
+                    self.inline[self.inline_len] = Some(owner);
+                    self.inline_len += 1;
+                } else {
+                    self.overflow.push(owner);
+                }
             }
             return true;
         }
@@ -193,8 +205,14 @@ impl<'a> DispatchFlight<'a> {
 }
 
 impl Drop for DispatchFlight<'_> {
+    #[inline]
     fn drop(&mut self) {
-        for owner in self.owners.drain(..) {
+        for slot in &mut self.inline[..self.inline_len] {
+            if let Some(owner) = slot.take() {
+                owner.finish_event();
+            }
+        }
+        for owner in self.overflow.drain(..) {
             owner.finish_event();
         }
     }
@@ -346,20 +364,27 @@ impl Shared {
     }
 }
 
+/// Listener table keyed by event name and numeric entry ID.
+///
+/// Trust boundary: `exact` and `shared` use [`FxHashMap`] (non-cryptographic
+/// hashing) on the assumption that event names are registered by trusted host
+/// plugins or local bridge runtimes rather than attacker-controlled arbitrary
+/// strings. Host applications that forward untrusted external input into
+/// dynamic event names must validate or bound the key space at the boundary.
 #[derive(Default)]
 pub(crate) struct Table {
-    exact: HashMap<Arc<str>, Vec<Arc<Entry>>>,
+    exact: FxHashMap<Arc<str>, Vec<Arc<Entry>>>,
     prefixes: Vec<Arc<Entry>>,
-    shared: HashMap<Arc<str>, Shared>,
+    shared: FxHashMap<Arc<str>, Shared>,
     /// `shared`'s size at which its unused lists are dropped.
     shared_prune: usize,
-    by_id: HashMap<u64, Arc<Entry>>,
+    by_id: FxHashMap<u64, Arc<Entry>>,
     back: i64,
     front: i64,
     next_id: u64,
 }
 
-fn shrink_if_sparse<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+fn shrink_if_sparse<K: Eq + std::hash::Hash, V, S: BuildHasher>(map: &mut HashMap<K, V, S>) {
     if map.capacity() > 64 && map.len() * 4 < map.capacity() {
         map.shrink_to_fit();
     }
@@ -491,8 +516,9 @@ impl Table {
     /// any entry that stopped being live after its dispatch selected it: an
     /// entry that is not live never is again (it is withdrawn, its owner is
     /// closing or gone, or the generation it was registered in has ended).
-    pub fn shared(&mut self, name: &Arc<str>) -> Option<Selected> {
-        let cached = self.shared.get(name).and_then(|s| {
+    pub fn shared_name(&mut self, name: &EventName) -> Option<Selected> {
+        let key = name.as_str();
+        let cached = self.shared.get(key).and_then(|s| {
             let base = s.list.upgrade()?;
             Some((base, s.before.clone(), s.after.clone()))
         });
@@ -500,18 +526,18 @@ impl Table {
             Some(parts) => parts,
             None => {
                 let mut all: Vec<Arc<Entry>> = Vec::new();
-                if let Some(list) = self.exact.get(&**name) {
+                if let Some(list) = self.exact.get(key) {
                     all.extend(list.iter().filter(|e| live_for_selection(e)).cloned());
                 }
                 let exact = all.len();
                 all.extend(
                     self.prefixes
                         .iter()
-                        .filter(|e| name.starts_with(&*e.name) && live_for_selection(e))
+                        .filter(|e| key.starts_with(&*e.name) && live_for_selection(e))
                         .cloned(),
                 );
                 if all.is_empty() {
-                    self.shared.remove(name);
+                    self.shared.remove(key);
                     return None;
                 }
                 if exact > 0 && all.len() > exact {
@@ -524,7 +550,7 @@ impl Table {
                     self.shared_prune = (self.shared.len() * 2).max(64);
                 }
                 self.shared.insert(
-                    name.clone(),
+                    name.to_arc(),
                     Shared {
                         list: Arc::downgrade(&list),
                         len: list.len(),
@@ -553,6 +579,22 @@ impl Table {
             return None;
         }
         Some(selected)
+    }
+
+    pub(crate) fn exact_iter(&self) -> impl Iterator<Item = (&Arc<str>, &Vec<Arc<Entry>>)> {
+        self.exact.iter()
+    }
+
+    pub(crate) fn exact_len(&self) -> usize {
+        self.exact.len()
+    }
+
+    pub(crate) fn prefixes_slice(&self) -> &[Arc<Entry>] {
+        &self.prefixes
+    }
+
+    pub(crate) fn total_entries(&self) -> usize {
+        self.by_id.len()
     }
 
     pub fn entries(&self) -> Vec<Arc<Entry>> {

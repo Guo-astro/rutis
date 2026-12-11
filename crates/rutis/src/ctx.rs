@@ -17,7 +17,7 @@ use crate::error::{
 };
 use crate::fiber::{
     join_task, mark_subtree_lineage, publish_subtree_closing, spawn_fiber, DisposeWaitError,
-    FiberInner, FiberState, FiberView, Intent, PluginId, TransitionTask,
+    FiberInner, FiberState, FiberView, Intent, Owner, OwnerState, PluginId, TransitionTask,
 };
 use crate::host::CtxHost;
 use crate::instrument::InstrumentMode;
@@ -70,7 +70,9 @@ pub(crate) struct CtxInner {
     pub(crate) shared: Arc<Shared>,
     pub(crate) parent: Option<Ctx>,
     pub(crate) fiber: Weak<FiberInner>,
+    pub(crate) owner: Arc<Owner>,
     pub(crate) isolate: Option<(TypeKey, ScopeId)>,
+    pub(crate) has_isolate: bool,
     pub(crate) instance: InstanceId,
     pub(crate) plugin_id: PluginId,
     pub(crate) closing: Arc<AtomicBool>,
@@ -165,20 +167,25 @@ impl Ctx {
         root_fiber.ctx.clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_child(
         shared: Arc<Shared>,
         parent: &Ctx,
         fiber: Weak<FiberInner>,
+        owner: Arc<Owner>,
         isolate: Option<(TypeKey, ScopeId)>,
         instance: InstanceId,
         plugin_id: PluginId,
         closing: Arc<AtomicBool>,
     ) -> Self {
+        let has_isolate = isolate.is_some() || parent.0.has_isolate;
         Self(Arc::new(CtxInner {
             shared,
             parent: Some(parent.clone()),
             fiber,
+            owner,
             isolate,
+            has_isolate,
             instance,
             plugin_id,
             closing,
@@ -190,6 +197,7 @@ impl Ctx {
     pub(crate) fn new_root(
         shared: Arc<Shared>,
         fiber: Weak<FiberInner>,
+        owner: Arc<Owner>,
         instance: InstanceId,
         plugin_id: PluginId,
         closing: Arc<AtomicBool>,
@@ -198,7 +206,9 @@ impl Ctx {
             shared,
             parent: None,
             fiber,
+            owner,
             isolate: None,
+            has_isolate: false,
             instance,
             plugin_id,
             closing,
@@ -220,7 +230,9 @@ impl Ctx {
             shared: self.0.shared.clone(),
             parent: self.0.parent.clone(),
             fiber: self.0.fiber.clone(),
+            owner: self.0.owner.clone(),
             isolate: self.0.isolate.clone(),
+            has_isolate: self.0.has_isolate,
             instance: self.0.instance,
             plugin_id: self.0.plugin_id,
             closing: self.0.closing.clone(),
@@ -275,18 +287,20 @@ impl Ctx {
     }
 
     pub(crate) fn subtree_closing(&self) -> bool {
-        let mut current = Some(self.clone());
+        let mut current: Option<&CtxInner> = Some(&self.0);
         while let Some(ctx) = current {
-            if ctx.0.closing.load(Ordering::SeqCst) {
+            if ctx.closing.load(Ordering::SeqCst) {
                 return true;
             }
-            current = ctx.0.parent.clone();
+            current = ctx.parent.as_ref().map(|p| &*p.0);
         }
         false
     }
 
     pub(crate) fn registration_open(&self) -> Result<(), Error> {
-        if self.0.shared.closing.load(Ordering::SeqCst) || self.subtree_closing() {
+        if self.0.shared.closing.load(Ordering::SeqCst)
+            || OwnerState::word_is_closed(self.0.owner.state.raw_load())
+        {
             Err(ErrorKind::Closed.into())
         } else {
             Ok(())
@@ -296,12 +310,18 @@ impl Ctx {
     /// Common precedence for public service and instance-event operations:
     /// permanent closure, inactive fiber, then key/instance validation.
     /// Registration itself repeats the state check under the admission lock.
+    #[inline]
     pub(crate) fn registration_preflight(&self) -> Result<(), Error> {
-        self.registration_open()?;
-        let fiber = self.0.fiber.upgrade().ok_or(ErrorKind::InactiveEffect)?;
-        let tr = fiber.transition.lock().unwrap();
-        self.check_generation(tr.generation, tr.state)?;
-        if matches!(tr.state, FiberState::Unloading | FiberState::Disposed) {
+        let word = self.0.owner.state.raw_load();
+        if self.0.shared.closing.load(Ordering::SeqCst) || OwnerState::word_is_closed(word) {
+            return Err(ErrorKind::Closed.into());
+        }
+        if !OwnerState::word_is_alive(word) && self.0.fiber.strong_count() == 0 {
+            return Err(ErrorKind::InactiveEffect.into());
+        }
+        let (generation, state) = self.0.owner.lifecycle();
+        self.check_generation(generation, state)?;
+        if matches!(state, FiberState::Unloading | FiberState::Disposed) {
             return Err(ErrorKind::InactiveEffect.into());
         }
         Ok(())
@@ -1759,6 +1779,7 @@ impl crate::host::CtxHost for Ctx {
             self.0.shared.clone(),
             self,
             self.0.fiber.clone(),
+            self.0.owner.clone(),
             Some((key.into(), Arc::from(label))),
             self.instance(),
             self.0.plugin_id,

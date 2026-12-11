@@ -271,6 +271,24 @@ impl<E: crate::Event> EventKey<E> {
         }
     }
 
+    pub(crate) fn checked_event_name(
+        &self,
+    ) -> Result<crate::bus::snapshot::EventName, crate::Error> {
+        let name = match &self.name {
+            Qualifier::Static(s) => crate::bus::snapshot::EventName::Static(s),
+            Qualifier::Dynamic(s) => crate::bus::snapshot::EventName::Dynamic(s.clone()),
+        };
+        if name.is_empty() {
+            let full = std::any::type_name::<E>();
+            let short = full.rsplit("::").next().unwrap_or(full);
+            return Err(crate::ErrorKind::EventNeedsName {
+                event: short.to_owned(),
+            }
+            .into());
+        }
+        Ok(name)
+    }
+
     /// The name to register or dispatch under. An event type whose `NAME`
     /// is empty has no name of its own (`rutis_bridge::events::Args`): its
     /// key needs one, `EventKey::dynamic(name)` (protocol spec §12.1).

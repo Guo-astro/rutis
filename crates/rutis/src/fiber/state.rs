@@ -3,6 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
+use super::FiberState;
 use crate::sync::{AtomicU64, AtomicUsize};
 
 /// [`OwnerState::live_generation`] while no listener of the generation is
@@ -108,11 +109,27 @@ impl OwnerState {
 
     /// May a listener registered in `generation` be called now? One load, the
     /// same word every call reads.
+    #[inline]
     pub fn admits(&self, generation: u64) -> bool {
         let word = self.word.load(Ordering::SeqCst);
         let open = word & (ALIVE | CLOSING | LINEAGE_CLOSED) == ALIVE;
         let live = word >> GENERATION_SHIFT;
         open && live != 0 && live == generation.wrapping_add(1)
+    }
+
+    #[inline]
+    pub fn raw_load(&self) -> u64 {
+        self.word.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    pub fn word_is_closed(word: u64) -> bool {
+        word & (CLOSING | LINEAGE_CLOSED) != 0
+    }
+
+    #[inline]
+    pub fn word_is_alive(word: u64) -> bool {
+        word & ALIVE != 0
     }
 
     /// The word's own view of the marker `FiberInner::alive` keeps: the debug
@@ -237,6 +254,35 @@ impl EventFlights {
 /// rather than whichever line a 16-byte-aligned `Arc` header left them in.
 /// The object is 64 bytes either way; the alignment costs one 64-byte block
 /// per fiber.
+#[inline]
+fn encode_state(state: FiberState) -> u64 {
+    match state {
+        FiberState::Pending => 0,
+        FiberState::Loading => 1,
+        FiberState::Active => 2,
+        FiberState::Failed => 3,
+        FiberState::Disposed => 4,
+        FiberState::Unloading => 5,
+    }
+}
+
+#[inline]
+fn decode_state(code: u64) -> FiberState {
+    match code {
+        0 => FiberState::Pending,
+        1 => FiberState::Loading,
+        2 => FiberState::Active,
+        3 => FiberState::Failed,
+        4 => FiberState::Disposed,
+        _ => FiberState::Unloading,
+    }
+}
+
+#[inline]
+fn pack_lifecycle(generation: u64, state: FiberState) -> u64 {
+    (generation << 3) | encode_state(state)
+}
+
 #[repr(align(64))]
 pub(crate) struct Owner {
     /// Alive, closing, lineage closed, and the generation whose listeners are
@@ -247,15 +293,36 @@ pub(crate) struct Owner {
     /// The calls started on this owner and not finished yet, which its unload
     /// waits for ([`EventFlights`]).
     pub flights: EventFlights,
+    /// Current `(generation, FiberState)` packed in one word for lock-free
+    /// `fiber.state()` and `registration_preflight()` reads.
+    lifecycle: AtomicU64,
 }
 
 impl Owner {
-    pub fn new(alive: bool, lineage_closed: bool, live: u64) -> Self {
+    pub fn new(alive: bool, lineage_closed: bool, live: u64, initial_state: FiberState) -> Self {
         Self {
             state: OwnerState::new(alive, lineage_closed, live),
             counted_by: AtomicU64::new(0),
             flights: EventFlights::new(),
+            lifecycle: AtomicU64::new(pack_lifecycle(0, initial_state)),
         }
+    }
+
+    #[inline]
+    pub fn publish_lifecycle(&self, generation: u64, state: FiberState) {
+        self.lifecycle
+            .store(pack_lifecycle(generation, state), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn lifecycle(&self) -> (u64, FiberState) {
+        let word = self.lifecycle.load(Ordering::Acquire);
+        (word >> 3, decode_state(word & 0x7))
+    }
+
+    #[inline]
+    pub fn fiber_state(&self) -> FiberState {
+        decode_state(self.lifecycle.load(Ordering::Acquire) & 0x7)
     }
 
     pub fn begin_event(&self) {
@@ -314,7 +381,7 @@ mod tests {
 
     #[test]
     fn owner_counts_and_state_are_one_object() {
-        let owner = Owner::new(true, false, 4);
+        let owner = Owner::new(true, false, 4, FiberState::Active);
         assert!(owner.state.admits(4));
         owner.begin_event();
         owner.counted_by.store(7, Ordering::Relaxed);
