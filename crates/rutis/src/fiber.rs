@@ -1405,7 +1405,7 @@ pub(crate) async fn drive(this: Arc<FiberInner>, mut rx: mpsc::UnboundedReceiver
             Intent::Shutdown(task) => Some(task.clone()),
             _ => None,
         };
-        let outcome = CatchUnwind::new(async {
+        let outcome = CatchUnwind::new(Box::pin(async {
             match intent {
                 Intent::RefreshDeps => FiberInner::refresh_deps(&this).await,
                 Intent::RefreshDepsJoin(task) => {
@@ -1521,10 +1521,10 @@ pub(crate) async fn drive(this: Arc<FiberInner>, mut rx: mpsc::UnboundedReceiver
                 }
             }
             this.flush_status();
-        })
+        }))
         .await;
         if let Err(panic) = outcome {
-            recover_driver_panic(&this, &mut rx, current_task, panic).await;
+            Box::pin(recover_driver_panic(&this, &mut rx, current_task, panic)).await;
             return;
         }
         if let Some(task) = shutdown_task {

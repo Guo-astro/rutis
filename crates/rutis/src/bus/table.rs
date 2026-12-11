@@ -33,9 +33,8 @@ fn live_for_selection(entry: &Entry) -> bool {
     entry.live()
 }
 
-/// Hot dispatch fields are grouped first (`#[repr(C)]`) so sweeping 64+
-/// listeners touches a single 64-byte cache line per entry.
-#[repr(C)]
+/// Listener table entry. Hot dispatch fields are kept together while letting
+/// rustc pack bools and `code_site` into enum discriminant padding.
 pub(crate) struct Entry {
     pub owner: Arc<Owner>,
     pub generation: u64,

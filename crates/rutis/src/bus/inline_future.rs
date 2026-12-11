@@ -191,7 +191,10 @@ impl<'a, T: Send + 'static> InlineSlot<'a, T> {
     where
         F: Future<Output = T> + Send + 'a,
     {
-        debug_assert!(matches!(self.state, InlineSlotState::Empty));
+        debug_assert!(
+            matches!(self.state, InlineSlotState::Empty),
+            "InlineSlot::start called while slot is occupied"
+        );
         if fits_inline::<F>() {
             let ptr = unsafe { self.as_mut().get_unchecked_mut().buf.0.as_mut_ptr() as *mut F };
             match unsafe { poll_at(ptr, cx, fut) } {
@@ -235,7 +238,10 @@ impl<'a, T: Send + 'static> InlineSlot<'a, T> {
         Map: FnOnce(F::Output) -> T,
         OnPanic: FnOnce(Box<dyn Any + Send>) -> T,
     {
-        debug_assert!(matches!(self.state, InlineSlotState::Empty));
+        debug_assert!(
+            matches!(self.state, InlineSlotState::Empty),
+            "InlineSlot::start_catching called while slot is occupied"
+        );
         if fits_inline::<Wrap>() {
             let ptr = unsafe { self.as_mut().get_unchecked_mut().buf.0.as_mut_ptr() as *mut Wrap };
             match unsafe { poll_catching_at(ptr, cx, make, wrap, project, map_ready, on_panic) } {
@@ -418,9 +424,20 @@ impl<T: 'static> Future for SlotFuture<T> {
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match &mut self.get_mut().inner {
-            SlotInner::Inline { buf, vtable, .. } => unsafe {
-                (vtable.poll)(buf.0.as_mut_ptr() as *mut u8, cx)
-            },
+            SlotInner::Inline {
+                buf,
+                vtable,
+                active,
+            } => {
+                debug_assert!(*active, "SlotFuture polled after completion");
+                let ptr = buf.0.as_mut_ptr() as *mut u8;
+                let poll = unsafe { (vtable.poll)(ptr, cx) };
+                if poll.is_ready() {
+                    *active = false;
+                    unsafe { (vtable.drop)(ptr) };
+                }
+                poll
+            }
             SlotInner::Boxed(fut) => fut.as_mut().poll(cx),
         }
     }

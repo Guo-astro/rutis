@@ -1715,3 +1715,5 @@ mod prop_tests;
 mod snapshot_tests;
 #[cfg(test)]
 mod transient_tests;
+#[cfg(test)]
+mod zero_copy_tests;

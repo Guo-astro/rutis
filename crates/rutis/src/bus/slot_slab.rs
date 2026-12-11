@@ -7,6 +7,8 @@ use std::any::Any;
 use std::cell::UnsafeCell;
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(debug_assertions)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
 
@@ -20,6 +22,8 @@ pub(crate) struct SlotSlab {
     first: UnsafeCell<AlignedBuf>,
     chunks: Box<[OnceLock<Box<[UnsafeCell<AlignedBuf>]>>]>,
     len: usize,
+    #[cfg(debug_assertions)]
+    used: Box<[AtomicBool]>,
 }
 
 // SAFETY: `start_at*` requires exclusive per-index access and `F: Send + 'static`.
@@ -95,7 +99,21 @@ impl SlotSlab {
             first: UnsafeCell::new(AlignedBuf::uninit()),
             chunks,
             len,
+            #[cfg(debug_assertions)]
+            used: (0..len).map(|_| AtomicBool::new(false)).collect(),
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    fn mark_used(&self, index: usize) {
+        debug_assert!(
+            index < self.len,
+            "SlotSlab index {index} out of bounds ({})",
+            self.len
+        );
+        let already = self.used[index].swap(true, Ordering::AcqRel);
+        debug_assert!(!already, "SlotSlab index {index} entered more than once");
     }
 
     #[inline]
@@ -128,6 +146,8 @@ impl SlotSlab {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        #[cfg(debug_assertions)]
+        self.mark_used(index);
         if fits_inline::<F>() {
             let ptr = self.slot_ptr(index) as *mut F;
             match unsafe { poll_at(ptr, cx, fut) } {
@@ -167,6 +187,8 @@ impl SlotSlab {
         Map: FnOnce(F::Output) -> T,
         OnPanic: FnOnce(Box<dyn Any + Send>) -> T,
     {
+        #[cfg(debug_assertions)]
+        self.mark_used(index);
         if fits_inline::<Wrap>() {
             let ptr = self.slot_ptr(index) as *mut Wrap;
             match unsafe { poll_catching_at(ptr, cx, make, wrap, project, map_ready, on_panic) } {

@@ -28,7 +28,9 @@ impl EventName {
         match self {
             Self::Static(s) => s,
             Self::Inline { len, buf } => {
-                // SAFETY: `Inline` is only constructed from valid UTF-8 `&str` bytes.
+                debug_assert!((*len as usize) <= INLINE_NAME_CAP);
+                // SAFETY: `Inline` is only constructed from valid UTF-8 `&str` bytes
+                // with `len as usize <= INLINE_NAME_CAP`.
                 unsafe { std::str::from_utf8_unchecked(&buf[..*len as usize]) }
             }
             Self::Dynamic(s) => s,
