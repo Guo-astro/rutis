@@ -37,6 +37,10 @@ struct Fake {
     /// unload stack runs while its answer is on its way (events protocol
     /// §7.1 step 5).
     held: Mutex<BTreeMap<String, tokio::sync::oneshot::Receiver<()>>>,
+    /// The size of every `events.call_batch` this runtime was sent
+    /// (`events-batch`): empty when the host fell back to one call per
+    /// listener.
+    batches: Mutex<Vec<usize>>,
 }
 
 impl Dispatch for Fake {
@@ -79,25 +83,113 @@ impl Dispatch for Fake {
                 let Value::Record(fields) = first()? else {
                     return Err(Error::value("events.call needs a record"));
                 };
-                let listener = fields["listener"].clone().json()?;
-                let behavior = self
-                    .listeners
-                    .lock()
-                    .unwrap()
-                    .get(listener.as_str().unwrap())
-                    .cloned();
-                self.calls.lock().unwrap().push(fields.clone());
-                match behavior {
-                    Some(behavior) => behavior(&fields),
-                    None => Err(Error::Remote {
-                        name: "BindingError".into(),
-                        message: format!("listener {listener} is withdrawn"),
-                        graph: None,
-                    }),
-                }
+                self.hear(&fields)
+            }
+            ("", "events.call_batch") => {
+                let Value::Record(fields) = first()? else {
+                    return Err(Error::value("events.call_batch needs a record"));
+                };
+                self.hear_batch(&fields)
             }
             _ => Err(Error::value(format!("no method {method}"))),
         }
+    }
+}
+
+impl Fake {
+    /// One `events.call`: the listener's answer, its call recorded.
+    fn hear(&self, fields: &BTreeMap<String, Value>) -> Reply {
+        let listener = fields["listener"].clone().json()?;
+        let behavior = self
+            .listeners
+            .lock()
+            .unwrap()
+            .get(listener.as_str().unwrap())
+            .cloned();
+        self.calls.lock().unwrap().push(fields.clone());
+        match behavior {
+            Some(behavior) => behavior(fields),
+            None => Err(Error::Remote {
+                name: "BindingError".into(),
+                message: format!("listener {listener} is withdrawn"),
+                graph: None,
+            }),
+        }
+    }
+
+    /// `events.call_batch`: one dispatch over this session's listeners, as
+    /// the runtimes run it (`events-batch`). `bail` and `serial` end at the
+    /// first answer that is a result; `parallel` calls every listener and
+    /// collects the failures in registration order.
+    fn hear_batch(&self, fields: &BTreeMap<String, Value>) -> Reply {
+        let mode: Json = fields["mode"].clone().json()?;
+        let ids: Vec<Json> = serde_json::from_value(fields["listeners"].clone().json()?)
+            .map_err(|error| Error::value(format!("events.call_batch needs listeners: {error}")))?;
+        self.batches.lock().unwrap().push(ids.len());
+        let call = |id: Json| {
+            let mut one = fields.clone();
+            one.insert("listener".into(), Value::Data(id));
+            self.hear(&one)
+        };
+        if mode.as_str() != Some("parallel") {
+            for id in ids {
+                match call(id)? {
+                    Value::Undefined | Value::Data(Json::Null) => {}
+                    Value::Data(Json::Bool(false)) => {}
+                    value => return Ok(value),
+                }
+            }
+            return Ok(Value::Undefined);
+        }
+        let mut failures = Vec::new();
+        for (index, id) in ids.into_iter().enumerate() {
+            if let Err(error) = call(id) {
+                failures.push((index, error));
+            }
+        }
+        match failures.len() {
+            0 => Ok(Value::Undefined),
+            1 => Err(failures.pop().unwrap().1),
+            _ => {
+                let name: Json = fields
+                    .get("name")
+                    .cloned()
+                    .and_then(|value| value.json().ok())
+                    .unwrap_or(Json::Null);
+                Err(aggregate(&name, failures))
+            }
+        }
+    }
+}
+
+/// A `parallel` batch's failures as `AggregateError`, the shape a runtime
+/// throws (events protocol §11).
+fn aggregate(name: &Json, failures: Vec<(usize, Error)>) -> Error {
+    let message = format!("{} listeners of {name} failed", failures.len());
+    let mut nodes = vec![Json::Null];
+    let mut children = Vec::new();
+    for (_, error) in failures {
+        let (name, child) = match error {
+            Error::Remote {
+                name,
+                message,
+                graph: None,
+            } => (name, message),
+            other => ("BindingError".to_owned(), other.to_string()),
+        };
+        nodes.push(json!({ "type": "error", "name": name, "message": child }));
+        children.push(json!({ "type": "reference", "value": nodes.len() - 1 }));
+    }
+    nodes[0] = json!({
+        "type": "error",
+        "name": "AggregateError",
+        "message": message,
+        "errors": children,
+    });
+    Error::Remote {
+        name: "AggregateError".into(),
+        message,
+        graph: Some(json!({ "root": { "type": "reference", "value": 0 }, "nodes": nodes })),
     }
 }
 
@@ -419,6 +511,76 @@ async fn rows_dispatch_and_hear_by_name() {
                 .contains("the calling row is not loaded in this runtime"),
             "{error}"
         );
+    })
+    .await;
+}
+
+/// guarantee: events/remote
+///
+/// Contiguous listeners of one session hear one dispatch in one batched
+/// call (`events-batch`), in registration order: `serial` ends at the first
+/// answer that is a result.
+#[tokio::test(flavor = "multi_thread")]
+async fn contiguous_listeners_of_one_session_are_batched() {
+    within("batch", async {
+        let rig = rig().await;
+        rig.load("chat", &[]).await;
+        rig.on("1", "t/b", Some("chat"), "async", answers(json!(null)))
+            .await;
+        rig.on("2", "t/b", Some("chat"), "async", answers(json!("hit")))
+            .await;
+        let out = rig.root.named("t/b").serial(args(&[])).await.unwrap();
+        assert_eq!(out.map(|value| value.0), Some(Value::Data(json!("hit"))));
+        assert_eq!(*rig.fake.batches.lock().unwrap(), vec![2]);
+        assert_eq!(rig.fake.calls.lock().unwrap().len(), 2);
+    })
+    .await;
+}
+
+/// A listener of this process between two of the runtime's breaks the run:
+/// only contiguous listeners of one session are batched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_listener_between_two_remote_ones_breaks_the_batch() {
+    within("batch-contiguous", async {
+        let rig = rig().await;
+        rig.load("chat", &[]).await;
+        rig.on("1", "t/b", Some("chat"), "async", answers(json!(null)))
+            .await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        rig.root
+            .listen::<Args>()
+            .name("t/b")
+            .on(answer(None, heard.clone()))
+            .unwrap();
+        rig.on("2", "t/b", Some("chat"), "async", answers(json!("hit")))
+            .await;
+        let out = rig.root.named("t/b").serial(args(&[])).await.unwrap();
+        assert_eq!(out.map(|value| value.0), Some(Value::Data(json!("hit"))));
+        assert!(rig.fake.batches.lock().unwrap().is_empty(), "no batch");
+        assert_eq!(rig.fake.calls.lock().unwrap().len(), 2);
+    })
+    .await;
+}
+
+/// A far end that did not declare `events-batch` never receives
+/// `events.call_batch`: one call per listener, exactly as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_far_end_without_events_batch_gets_one_call_per_listener() {
+    within("batch-fallback", async {
+        let mut endpoint = Endpoint::rust(id("rt"));
+        endpoint
+            .capabilities
+            .retain(|capability| capability != "events-batch");
+        let rig = rig_with(Ctx::root().unwrap(), endpoint).await.unwrap();
+        rig.load("chat", &[]).await;
+        rig.on("1", "t/b", Some("chat"), "async", answers(json!(null)))
+            .await;
+        rig.on("2", "t/b", Some("chat"), "async", answers(json!("hit")))
+            .await;
+        let out = rig.root.named("t/b").serial(args(&[])).await.unwrap();
+        assert_eq!(out.map(|value| value.0), Some(Value::Data(json!("hit"))));
+        assert!(rig.fake.batches.lock().unwrap().is_empty(), "no batch");
+        assert_eq!(rig.fake.calls.lock().unwrap().len(), 2);
     })
     .await;
 }

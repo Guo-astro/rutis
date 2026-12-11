@@ -1875,6 +1875,8 @@ mod catalog_sync_tests {
 }
 
 #[cfg(test)]
+mod batch_tests;
+#[cfg(test)]
 mod emit_queue_tests;
 #[cfg(test)]
 mod prop_tests;

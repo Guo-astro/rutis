@@ -177,6 +177,9 @@ pub(crate) enum IncomingBin {
 mod decode;
 mod encode;
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) use decode::decode_incoming;
 pub(crate) use encode::{
     chunk_slice_size, encode_chunk, write_await, write_call, write_control_frame, write_get,

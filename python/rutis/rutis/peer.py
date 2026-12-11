@@ -1182,6 +1182,25 @@ class Peer:
             else:
                 self.receive(item)
 
+    def _unblock(self) -> None:
+        """Lower the synchronous-call count (#1506): at zero, a frame that
+        arrived while the count was above zero is drained, since no frame
+        after it may come to schedule that drain.
+
+        Called only on the loop's thread, by the two places a synchronous
+        call ends, so `call_soon` schedules it there."""
+        with self._cv:
+            self._blocking -= 1
+            wake = self._blocking == 0 and bool(self._inbox) and not self._wake_pending
+            if wake:
+                self._wake_pending = True
+        if not wake:
+            return
+        try:
+            self.loop.call_soon(self._drain)
+        except RuntimeError:
+            pass  # the loop is gone
+
     def _send(self, frame: dict) -> None:
         if self.closed_error is not None:
             raise self.closed_error
@@ -1731,15 +1750,8 @@ class Peer:
                     raise self.closed_error
                 self._drain()
         finally:
-            self._blocking -= 1
             self._waiting.pop()
-            if self._blocking == 0:
-                with self._cv:
-                    has_more = bool(self._inbox) and not self._wake_pending
-                    if has_more:
-                        self._wake_pending = True
-                if has_more:
-                    self.loop.call_soon(self._drain)
+            self._unblock()
             if not self._waiting:
                 for job in list(self._queued):
                     self.loop.call_soon(self._run, job)
@@ -2225,7 +2237,7 @@ class Peer:
             self._context.reset(token)
             self._sync_path = previous
             if synchronous:
-                self._blocking -= 1
+                self._unblock()
 
     def _task(self, coroutine: Any, call: str | None = None) -> asyncio.Future:
         """A task for a returned coroutine, started at once like a JS async

@@ -1346,22 +1346,25 @@ impl RemoteListener for WireEntry {
             Some(source) => connection.forward(source, build),
             None => build(),
         };
-        let send = || {
-            request.and_then(|request| {
-                connection
-                    .invoke_settled("", "events.call_batch", request)
-                    .map_err(to_cordis)
-            })
-        };
+        // A request this side cannot encode (a value the far end does not
+        // take) is no batch: the callers fall back to one invocation per
+        // listener, which fails only the listener whose arguments it is.
+        let request = request.ok()?;
+        let send = || connection.invoke_settled("", "events.call_batch", request);
         let started = match &source {
             Some(source) => connection.forward(source, send),
             None => send(),
+        };
+        let started = match started {
+            Ok(started) => started,
+            Err(Error::Value { .. }) => return None,
+            Err(error) => return Some(Box::pin(std::future::ready(Err(to_cordis(error))))),
         };
         let event_name = call.name().to_owned();
         let unloading = self.owner.cancelled();
         let run = async move {
             let answer = async move {
-                let value = started?.await.map_err(|err| match mode {
+                let value = started.await.map_err(|err| match mode {
                     Mode::Parallel => super::errors::unpack_parallel_batch(&event_name, err),
                     _ => to_cordis(err),
                 })?;
@@ -1390,8 +1393,9 @@ impl RemoteListener for WireEntry {
         };
         let mode = call.mode();
         let own = self.own(call.origin());
-        let reply = forwarded(&connection, || {
-            let request = self.request_batch(
+        // A request this side cannot encode is no batch (as in `call_batch`).
+        let request = forwarded(&connection, || {
+            self.request_batch(
                 ids,
                 Invocation {
                     name: call.name(),
@@ -1402,11 +1406,17 @@ impl RemoteListener for WireEntry {
                     next: None,
                     sync: false,
                 },
-            )?;
-            connection
-                .invoke("", "events.call_batch", request)
-                .map_err(to_cordis)
+            )
+        })
+        .ok()?;
+        let reply = forwarded(&connection, || {
+            connection.invoke("", "events.call_batch", request)
         });
+        // The arguments cannot cross: no batch (as in `call_batch`).
+        let reply = match reply {
+            Err(Error::Value { .. }) => return None,
+            other => other.map_err(to_cordis),
+        };
         Some(reply.map(|value| result_from_wire(value, mode)))
     }
 

@@ -4,21 +4,36 @@
 //! (`HostDispatch` / `BridgeWire`), large `Bytes` transfers, and multi-listener
 //! cross-session event dispatch.
 use std::hint::black_box;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::time::Instant;
 
+#[cfg(unix)]
 use rutis::events::{Call, SyncCall};
+#[cfg(unix)]
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect};
+#[cfg(unix)]
 use rutis::internal::CtxInternal;
+#[cfg(unix)]
 use rutis::{Ctx, Event};
-use rutis_bridge::channel::{Channel, Close, Closer, PeerId};
+use rutis_bridge::channel::{Channel, PeerId};
+#[cfg(unix)]
+use rutis_bridge::channel::{Close, Closer};
 use rutis_bridge::memory;
+#[cfg(unix)]
 use rutis_bridge::pipe;
-use rutis_bridge::session::{call_service, Connection, Dispatch, Endpoint, Reply, Value};
+#[cfg(unix)]
+use rutis_bridge::session::call_service;
+use rutis_bridge::session::{Connection, Dispatch, Endpoint, Reply, Value};
+#[cfg(unix)]
 use rutis_bridge::{LocalId, Session};
 
+#[cfg(unix)]
 struct ShutUnix(Mutex<Option<UnixStream>>);
+#[cfg(unix)]
 impl Closer for ShutUnix {
     fn close(&self, _: Close) {
         if let Some(stream) = self.0.lock().unwrap().take() {
@@ -27,6 +42,7 @@ impl Closer for ShutUnix {
     }
 }
 
+#[cfg(unix)]
 fn unix_channel_pair() -> (Channel, Channel) {
     let (a, b) = UnixStream::pair().unwrap();
     let make = |stream: UnixStream| {
@@ -50,6 +66,7 @@ impl Dispatch for BenchDispatch {
     }
 }
 
+#[cfg(unix)]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RecordPayload {
     id: u64,
@@ -57,6 +74,7 @@ pub struct RecordPayload {
     entries: Vec<RecordItem>,
 }
 
+#[cfg(unix)]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RecordItem {
     key: String,
@@ -65,6 +83,7 @@ pub struct RecordItem {
     active: bool,
 }
 
+#[cfg(unix)]
 fn make_payload_16kb() -> RecordPayload {
     let entries = (0..180)
         .map(|i| RecordItem {
@@ -86,8 +105,10 @@ fn make_payload_16kb() -> RecordPayload {
     }
 }
 
+#[cfg(unix)]
 pub struct MarkedEcho;
 
+#[cfg(unix)]
 #[rutis::service(name = "marked_echo")]
 impl MarkedEcho {
     pub fn echo_record(&self, payload: RecordPayload) -> RecordPayload {
@@ -98,7 +119,9 @@ impl MarkedEcho {
     }
 }
 
+#[cfg(unix)]
 struct MarkedEchoPlugin;
+#[cfg(unix)]
 impl DynPlugin for MarkedEchoPlugin {
     fn name(&self) -> &str {
         "marked_echo_plugin"
@@ -111,12 +134,14 @@ impl DynPlugin for MarkedEchoPlugin {
     }
 }
 
+#[cfg(unix)]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct FanoutEvent {
     seq: u64,
     label: String,
 }
 
+#[cfg(unix)]
 impl Event for FanoutEvent {
     const NAME: &'static str = "bench/fanout";
     type Value = u64;
@@ -153,6 +178,7 @@ async fn open_pair(a: Channel, b: Channel) -> (Connection, Connection) {
     (conn_a, conn_b)
 }
 
+#[cfg(unix)]
 async fn wait_for_listeners(ctx: &Ctx, expected: usize) {
     for _ in 0..2000 {
         let (snapshot, disposer) = ctx.events().watch_table(ctx, |_| {}).unwrap();
@@ -169,6 +195,7 @@ async fn wait_for_listeners(ctx: &Ctx, expected: usize) {
     panic!("timed out waiting for {expected} remote listeners");
 }
 
+#[cfg(unix)]
 async fn wait_for_service(ctx: &Ctx, name: &str) {
     for _ in 0..2000 {
         if call_service::<u64>(ctx, name, "echoSmall", (1u64, 2u64))
@@ -199,52 +226,55 @@ fn main() {
     println!("=== rutis-bridge FFI / IPC Benchmark (scale={scale}) ===");
 
     // 1. Direct Connection RPC over Unix socket pipe::framed
-    let (u_a, u_b) = unix_channel_pair();
-    let (conn_a, _conn_b) = rt.block_on(open_pair(u_a, u_b));
-
-    measure_samples("pipe_rpc_small_sync", 200, 2000 * scale, |i| {
-        let args = Value::List(vec![Value::Data(serde_json::json!(i))]);
-        let res = conn_a.invoke("", "echo_sync", args).unwrap();
-        black_box(res);
-    });
-
-    measure_samples("pipe_rpc_small_async", 200, 2000 * scale, |i| {
-        let args = Value::List(vec![Value::Data(serde_json::json!(i))]);
-        let res = rt.block_on(async {
-            conn_a
-                .invoke_settled("", "echo_async", args)
-                .unwrap()
-                .await
-                .unwrap()
-        });
-        black_box(res);
-    });
-
     let bytes_1mb = vec![0xABu8; 1 << 20];
-    measure_samples("pipe_rpc_bytes_1mb", 5, 40 * scale, |_| {
-        let args = Value::List(vec![Value::Bytes(bytes_1mb.clone())]);
-        let res = rt.block_on(async {
-            conn_a
-                .invoke_settled("", "bytes_echo", args)
-                .unwrap()
-                .await
-                .unwrap()
-        });
-        black_box(res);
-    });
+    #[cfg(unix)]
+    {
+        let (u_a, u_b) = unix_channel_pair();
+        let (conn_a, _conn_b) = rt.block_on(open_pair(u_a, u_b));
 
-    let bytes_20mb = vec![0xCDu8; 20 << 20];
-    measure_samples("pipe_rpc_bytes_20mb", 1, 5 * scale, |_| {
-        let args = Value::List(vec![Value::Bytes(bytes_20mb.clone())]);
-        let res = rt.block_on(async {
-            conn_a
-                .invoke_settled("", "bytes_echo", args)
-                .unwrap()
-                .await
-                .unwrap()
+        measure_samples("pipe_rpc_small_sync", 200, 2000 * scale, |i| {
+            let args = Value::List(vec![Value::Data(serde_json::json!(i))]);
+            let res = conn_a.invoke("", "echo_sync", args).unwrap();
+            black_box(res);
         });
-        black_box(res);
-    });
+
+        measure_samples("pipe_rpc_small_async", 200, 2000 * scale, |i| {
+            let args = Value::List(vec![Value::Data(serde_json::json!(i))]);
+            let res = rt.block_on(async {
+                conn_a
+                    .invoke_settled("", "echo_async", args)
+                    .unwrap()
+                    .await
+                    .unwrap()
+            });
+            black_box(res);
+        });
+
+        measure_samples("pipe_rpc_bytes_1mb", 5, 40 * scale, |_| {
+            let args = Value::List(vec![Value::Bytes(bytes_1mb.clone())]);
+            let res = rt.block_on(async {
+                conn_a
+                    .invoke_settled("", "bytes_echo", args)
+                    .unwrap()
+                    .await
+                    .unwrap()
+            });
+            black_box(res);
+        });
+
+        let bytes_20mb = vec![0xCDu8; 20 << 20];
+        measure_samples("pipe_rpc_bytes_20mb", 1, 5 * scale, |_| {
+            let args = Value::List(vec![Value::Bytes(bytes_20mb.clone())]);
+            let res = rt.block_on(async {
+                conn_a
+                    .invoke_settled("", "bytes_echo", args)
+                    .unwrap()
+                    .await
+                    .unwrap()
+            });
+            black_box(res);
+        });
+    }
 
     // 2. Direct Connection RPC over memory::pair (isolates codec & session from socket)
     let (m_a, m_b) = memory::pair();
@@ -275,144 +305,148 @@ fn main() {
     });
 
     // 3. Full two-kernel Session over Unix socket: #[rutis::service] & 100-listener EventBus fanout
-    let (s_a, s_b) = unix_channel_pair();
-    let host_root = Ctx::root().unwrap();
-    let peer_root = Ctx::root().unwrap();
-    host_root
-        .provide(LocalId(PeerId::new("host").unwrap()))
-        .unwrap();
-    peer_root
-        .provide(LocalId(PeerId::new("peer").unwrap()))
-        .unwrap();
-    let svc_plugin = peer_root.plugin(MarkedEchoPlugin);
-    rt.block_on(async { (&svc_plugin).await.unwrap() });
-    let sess_a = host_root.plugin(Session::new(s_a));
-    let sess_b = peer_root.plugin(Session::new(s_b));
-    rt.block_on(async {
-        let (ra, rb) = tokio::join!(&sess_a, &sess_b);
-        ra.unwrap();
-        rb.unwrap();
-    });
-
-    rt.block_on(wait_for_service(&host_root, "marked_echo"));
-
-    measure_samples("session_marked_small_async", 200, 2000 * scale, |i| {
-        let out: u64 = rt
-            .block_on(call_service(
-                &host_root,
-                "marked_echo",
-                "echoSmall",
-                (i as u64, 7u64),
-            ))
+    #[cfg(unix)]
+    {
+        let (s_a, s_b) = unix_channel_pair();
+        let host_root = Ctx::root().unwrap();
+        let peer_root = Ctx::root().unwrap();
+        host_root
+            .provide(LocalId(PeerId::new("host").unwrap()))
             .unwrap();
-        black_box(out);
-    });
-
-    let payload_16kb = make_payload_16kb();
-    measure_samples("session_marked_json_16kb", 50, 500 * scale, |_| {
-        let out: RecordPayload = rt
-            .block_on(call_service(
-                &host_root,
-                "marked_echo",
-                "echoRecord",
-                (payload_16kb.clone(),),
-            ))
+        peer_root
+            .provide(LocalId(PeerId::new("peer").unwrap()))
             .unwrap();
-        black_box(out);
-    });
-
-    // Register 100 listeners on peer_root; only the 100th returns Some(ev.seq)
-    let mut disposers = Vec::with_capacity(100);
-    for idx in 0..100usize {
-        if idx == 99 {
-            disposers.push(
-                peer_root
-                    .on_sync::<FanoutEvent>(
-                        move |ev: Arc<FanoutEvent>, _: SyncCall<'_, FanoutEvent>| Ok(Some(ev.seq)),
-                    )
-                    .unwrap(),
-            );
-        } else {
-            disposers.push(
-                peer_root
-                    .on_sync::<FanoutEvent>(
-                        move |_ev: Arc<FanoutEvent>, _: SyncCall<'_, FanoutEvent>| Ok(None),
-                    )
-                    .unwrap(),
-            );
-        }
-    }
-    rt.block_on(wait_for_listeners(&host_root, 100));
-
-    let sample_ev = FanoutEvent {
-        seq: 1,
-        label: "fanout_payload".into(),
-    };
-
-    measure_samples("session_fanout_100_bail", 5, 50 * scale, |i| {
-        let mut ev = sample_ev.clone();
-        ev.seq = i as u64;
-        let out = host_root.bail(ev).unwrap();
-        assert_eq!(out, Some(i as u64));
-        black_box(out);
-    });
-
-    measure_samples("session_fanout_100_serial", 5, 50 * scale, |i| {
-        let mut ev = sample_ev.clone();
-        ev.seq = i as u64;
-        let out = rt.block_on(host_root.serial(ev)).unwrap();
-        assert_eq!(out, Some(i as u64));
-        black_box(out);
-    });
-
-    measure_samples("session_fanout_100_parallel", 5, 50 * scale, |i| {
-        let mut ev = sample_ev.clone();
-        ev.seq = i as u64;
-        rt.block_on(host_root.parallel(ev)).unwrap();
-    });
-
-    // Replace with 1 async listener for burst-1000 emit throughput benchmark
-    for d in disposers {
-        rt.block_on(d.dispose()).unwrap();
-    }
-    let burst_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let burst_notify = Arc::new(tokio::sync::Notify::new());
-    let bc = burst_count.clone();
-    let bn = burst_notify.clone();
-    let _burst_d = peer_root
-        .on::<FanoutEvent>(move |_ev: Arc<FanoutEvent>, _call: Call<FanoutEvent>| {
-            let bc = bc.clone();
-            let bn = bn.clone();
-            async move {
-                if bc.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1 == 1000 {
-                    bn.notify_one();
-                }
-                Ok(None)
-            }
-        })
-        .unwrap();
-    rt.block_on(wait_for_listeners(&host_root, 1));
-
-    measure_samples("session_burst_1000_emit", 2, 10 * scale, |_| {
-        burst_count.store(0, std::sync::atomic::Ordering::Release);
+        let svc_plugin = peer_root.plugin(MarkedEchoPlugin);
+        rt.block_on(async { (&svc_plugin).await.unwrap() });
+        let sess_a = host_root.plugin(Session::new(s_a));
+        let sess_b = peer_root.plugin(Session::new(s_b));
         rt.block_on(async {
-            for seq in 0..1000u64 {
-                host_root
-                    .emit(FanoutEvent {
-                        seq,
-                        label: "burst".into(),
-                    })
-                    .unwrap();
-            }
-            while burst_count.load(std::sync::atomic::Ordering::Acquire) < 1000 {
-                burst_notify.notified().await;
-            }
+            let (ra, rb) = tokio::join!(&sess_a, &sess_b);
+            ra.unwrap();
+            rb.unwrap();
         });
-    });
 
-    drop(_burst_d);
-    drop(sess_a);
-    drop(sess_b);
-    drop(svc_plugin);
+        rt.block_on(wait_for_service(&host_root, "marked_echo"));
 
+        measure_samples("session_marked_small_async", 200, 2000 * scale, |i| {
+            let out: u64 = rt
+                .block_on(call_service(
+                    &host_root,
+                    "marked_echo",
+                    "echoSmall",
+                    (i as u64, 7u64),
+                ))
+                .unwrap();
+            black_box(out);
+        });
+
+        let payload_16kb = make_payload_16kb();
+        measure_samples("session_marked_json_16kb", 50, 500 * scale, |_| {
+            let out: RecordPayload = rt
+                .block_on(call_service(
+                    &host_root,
+                    "marked_echo",
+                    "echoRecord",
+                    (payload_16kb.clone(),),
+                ))
+                .unwrap();
+            black_box(out);
+        });
+
+        // Register 100 listeners on peer_root; only the 100th returns Some(ev.seq)
+        let mut disposers = Vec::with_capacity(100);
+        for idx in 0..100usize {
+            if idx == 99 {
+                disposers.push(
+                    peer_root
+                        .on_sync::<FanoutEvent>(
+                            move |ev: Arc<FanoutEvent>, _: SyncCall<'_, FanoutEvent>| {
+                                Ok(Some(ev.seq))
+                            },
+                        )
+                        .unwrap(),
+                );
+            } else {
+                disposers.push(
+                    peer_root
+                        .on_sync::<FanoutEvent>(
+                            move |_ev: Arc<FanoutEvent>, _: SyncCall<'_, FanoutEvent>| Ok(None),
+                        )
+                        .unwrap(),
+                );
+            }
+        }
+        rt.block_on(wait_for_listeners(&host_root, 100));
+
+        let sample_ev = FanoutEvent {
+            seq: 1,
+            label: "fanout_payload".into(),
+        };
+
+        measure_samples("session_fanout_100_bail", 5, 50 * scale, |i| {
+            let mut ev = sample_ev.clone();
+            ev.seq = i as u64;
+            let out = host_root.bail(ev).unwrap();
+            assert_eq!(out, Some(i as u64));
+            black_box(out);
+        });
+
+        measure_samples("session_fanout_100_serial", 5, 50 * scale, |i| {
+            let mut ev = sample_ev.clone();
+            ev.seq = i as u64;
+            let out = rt.block_on(host_root.serial(ev)).unwrap();
+            assert_eq!(out, Some(i as u64));
+            black_box(out);
+        });
+
+        measure_samples("session_fanout_100_parallel", 5, 50 * scale, |i| {
+            let mut ev = sample_ev.clone();
+            ev.seq = i as u64;
+            rt.block_on(host_root.parallel(ev)).unwrap();
+        });
+
+        // Replace with 1 async listener for burst-1000 emit throughput benchmark
+        for d in disposers {
+            rt.block_on(d.dispose()).unwrap();
+        }
+        let burst_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let burst_notify = Arc::new(tokio::sync::Notify::new());
+        let bc = burst_count.clone();
+        let bn = burst_notify.clone();
+        let _burst_d = peer_root
+            .on::<FanoutEvent>(move |_ev: Arc<FanoutEvent>, _call: Call<FanoutEvent>| {
+                let bc = bc.clone();
+                let bn = bn.clone();
+                async move {
+                    if bc.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1 == 1000 {
+                        bn.notify_one();
+                    }
+                    Ok(None)
+                }
+            })
+            .unwrap();
+        rt.block_on(wait_for_listeners(&host_root, 1));
+
+        measure_samples("session_burst_1000_emit", 2, 10 * scale, |_| {
+            burst_count.store(0, std::sync::atomic::Ordering::Release);
+            rt.block_on(async {
+                for seq in 0..1000u64 {
+                    host_root
+                        .emit(FanoutEvent {
+                            seq,
+                            label: "burst".into(),
+                        })
+                        .unwrap();
+                }
+                while burst_count.load(std::sync::atomic::Ordering::Acquire) < 1000 {
+                    burst_notify.notified().await;
+                }
+            });
+        });
+
+        drop(_burst_d);
+        drop(sess_a);
+        drop(sess_b);
+        drop(svc_plugin);
+    }
 }

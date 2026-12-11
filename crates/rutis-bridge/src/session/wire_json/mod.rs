@@ -16,6 +16,9 @@ mod frame_reader;
 mod value_reader;
 mod writer;
 
+#[cfg(test)]
+mod tests;
+
 use frame_reader::IncomingSeed;
 pub(crate) use writer::{
     write_call_json, write_invoke_json, write_return_json, CallMeta, PreparedRef,
