@@ -185,6 +185,7 @@ fn a_failed_send_says_how_the_process_ended() {
         let mut sender = EndedSender {
             sender: Box::new(Broken),
             ended: exit.clone(),
+            binary: false,
         };
 
         let recording = {
@@ -221,6 +222,7 @@ fn a_send_waiting_for_the_process_is_woken_by_closing_here() {
         let mut sender = EndedSender {
             sender: Box::new(Broken),
             ended: exit.clone(),
+            binary: false,
         };
 
         let sending = {
@@ -271,6 +273,7 @@ fn a_refused_message_does_not_wait_for_the_process() {
         let mut sender = EndedSender {
             sender: Box::new(Broken),
             ended: exit.clone(),
+            binary: false,
         };
         // The send finishes before these two are let through: a send that
         // waited here would leave the model deadlocked at this barrier.

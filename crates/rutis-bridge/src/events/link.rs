@@ -506,6 +506,95 @@ impl Link {
                 .unwrap_or_else(|_| Err(binding("the emit was dropped")))
         }))
     }
+
+    /// Batched invocation of multiple local entries for one dispatch (`events-batch`).
+    fn call_batch(&self, source: &Connection, request: Value) -> Reply {
+        let mut fields = match request {
+            Value::Record(fields) => fields,
+            Value::Data(Json::Object(fields)) => fields
+                .into_iter()
+                .map(|(key, value)| (key, Value::Data(value)))
+                .collect(),
+            _ => return Err(binding("events.call_batch needs its call")),
+        };
+        let text =
+            |fields: &mut std::collections::BTreeMap<String, Value>, field: &str| match fields
+                .remove(field)
+            {
+                Some(Value::Data(Json::String(text))) => Ok(text),
+                _ => Err(binding(format!("events.call_batch needs a {field}"))),
+            };
+        let listeners: Vec<String> = match fields.remove("listeners") {
+            Some(v) => crate::session::decode(v.json()?)?,
+            None => return Err(binding("events.call_batch needs listeners")),
+        };
+        let name = text(&mut fields, "name")?;
+        let dispatch = text(&mut fields, "dispatch")?;
+        let mode = match text(&mut fields, "mode")?.as_str() {
+            "emit" => Mode::Emit,
+            "parallel" => Mode::Parallel,
+            "serial" => Mode::Serial,
+            "bail" => Mode::Bail,
+            other => return Err(binding(format!("events.call_batch: unknown mode {other}"))),
+        };
+        let args = match fields.remove("args") {
+            None | Some(Value::Undefined) => Vec::new(),
+            Some(args) => args.list()?,
+        };
+        let withdrawn_message = format!("the listener of {name} is withdrawn");
+        let withdrawn = move || binding(withdrawn_message.clone());
+        let ids: Vec<u64> = {
+            let state = self.state.lock().unwrap();
+            listeners
+                .iter()
+                .map(|l| state.calls.get(l).copied().ok_or_else(withdrawn.clone()))
+                .collect::<Result<_, _>>()?
+        };
+        let payload = from_wire(args);
+        let dispatch_id = dispatch_id(self.origin, &dispatch);
+        let origin = Some(self.origin);
+        let ctx = self.ctx.clone();
+        let mapped = move |error: RutisError| match &*error {
+            ErrorKind::ListenerWithdrawn { .. } => withdrawn(),
+            error => to_session(error),
+        };
+        let call = EntryCall {
+            name: name.clone(),
+            mode,
+            payload,
+            next: None,
+            dispatch: dispatch_id,
+            origin,
+        };
+        if mode.is_sync() {
+            let result = ctx
+                .events()
+                .invoke_entries_sync(&ctx, &ids, call)
+                .map_err(mapped)?;
+            return result_to_wire(result);
+        }
+        let run = with_caller(source.clone(), async move {
+            match mode {
+                Mode::Serial => {
+                    let result = ctx
+                        .events()
+                        .invoke_entries_serial(&ctx, ids, call)
+                        .await
+                        .map_err(mapped)?;
+                    result_to_wire(result)
+                }
+                Mode::Parallel => {
+                    ctx.events()
+                        .invoke_entries_parallel(&ctx, ids, call)
+                        .await
+                        .map_err(mapped)?;
+                    Ok(Value::Undefined)
+                }
+                _ => Ok(Value::Undefined),
+            }
+        });
+        Ok(Value::cancellable_future(run))
+    }
 }
 
 /// The far end's dispatch id as one of this bus's: the same for every call
@@ -545,6 +634,7 @@ impl crate::peer::Handler for Handler {
             "events.on" => link.accept(first),
             "events.off" => link.forget(first),
             "events.call" => link.call(connection, first),
+            "events.call_batch" => link.call_batch(connection, first),
             _ => Err(binding(format!("{method} is not offered here"))),
         }
     }

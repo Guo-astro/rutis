@@ -1033,6 +1033,29 @@ pub(crate) fn call_sync<const METRICS: bool>(
 
 // ── modes ────────────────────────────────────────────────────────
 
+enum ParallelOutcome {
+    None,
+    One(usize, Arc<ErrorKind>),
+    Many(Vec<(usize, Arc<ErrorKind>)>),
+}
+
+fn flatten_parallel_err(index: usize, err: Error) -> ParallelOutcome {
+    let shared = err.shared();
+    if let ErrorKind::ListenersFailed { errors: inner, .. } = &*shared {
+        ParallelOutcome::Many(inner.iter().cloned().map(|e| (index, e)).collect())
+    } else {
+        ParallelOutcome::One(index, shared)
+    }
+}
+
+fn push_parallel_outcome(errors: &mut Vec<(usize, Arc<ErrorKind>)>, outcome: ParallelOutcome) {
+    match outcome {
+        ParallelOutcome::None => {}
+        ParallelOutcome::One(index, err) => errors.push((index, err)),
+        ParallelOutcome::Many(list) => errors.extend(list),
+    }
+}
+
 /// Collect `parallel`'s results: errors in registration order.
 /// Uses a single reused heap slot + per-owner `DispatchFlight` for listeners
 /// completing on first poll, allocating/spawning only when a call yields `Pending`.
@@ -1049,9 +1072,13 @@ pub(crate) async fn run_parallel<const METRICS: bool>(
     let mut slot = ReusableSlot::new();
     let mut remote_owned: Option<Arc<OwnedInv>> = None;
 
-    for (index, entry) in slice.iter().enumerate() {
+    let mut pos = 0usize;
+    while pos < slice.len() {
+        let index = pos;
+        let entry = &slice[pos];
         match &entry.body {
             Body::Sync(listener) => {
+                pos += 1;
                 if !inv.bus.start(entry, &mut flight) {
                     continue;
                 }
@@ -1060,6 +1087,7 @@ pub(crate) async fn run_parallel<const METRICS: bool>(
                 }
             }
             Body::Async(listener) => {
+                pos += 1;
                 if !inv.bus.start(entry, &mut flight) {
                     continue;
                 }
@@ -1095,14 +1123,132 @@ pub(crate) async fn run_parallel<const METRICS: bool>(
                                 if let Some(sample) = sample {
                                     sample.finish(outcome_of(res.is_ok()));
                                 }
-                                (index, res.err().map(Error::shared))
+                                match res {
+                                    Ok(_) => ParallelOutcome::None,
+                                    Err(err) => ParallelOutcome::One(index, err.shared()),
+                                }
                             },
                             handle,
                         );
                     }
                 }
             }
-            Body::Remote(_) => {
+            Body::Remote(first) => {
+                if !METRICS {
+                    if let Some(key) = first.batch_key() {
+                        let mut end = pos + 1;
+                        while end < slice.len() {
+                            match &slice[end].body {
+                                Body::Remote(r)
+                                    if r.batch_key() == Some(key) && r.id().is_some() =>
+                                {
+                                    end += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if end - pos >= 2 && first.id().is_some() {
+                            let start_idx = pos;
+                            let mut batch_entries = Vec::with_capacity(end - pos);
+                            let mut flights = Vec::with_capacity(end - pos);
+                            for candidate in &slice[pos..end] {
+                                if let Some(call_flight) = inv.bus.start_alone(candidate) {
+                                    batch_entries.push(candidate.clone());
+                                    flights.push(call_flight);
+                                }
+                            }
+                            pos = end;
+                            if batch_entries.is_empty() {
+                                continue;
+                            }
+                            let owned = remote_owned
+                                .get_or_insert_with(|| {
+                                    Arc::new(OwnedInv {
+                                        bus: inv.bus.clone(),
+                                        emitter: inv.emitter.clone(),
+                                        name: inv.name.clone(),
+                                        mode: inv.mode,
+                                        payload: payload.clone(),
+                                        dispatch: inv.dispatch,
+                                        origin: inv.origin,
+                                    })
+                                })
+                                .clone();
+                            if batch_entries.len() == 1 {
+                                let entry = batch_entries.pop().unwrap();
+                                let call_flight = flights.pop().unwrap();
+                                let call = async move {
+                                    let _flight = call_flight;
+                                    let inv = owned.inv();
+                                    match call_async::<METRICS>(&entry, &inv, None).await {
+                                        Ok(_) => ParallelOutcome::None,
+                                        Err(err) => ParallelOutcome::One(start_idx, err.shared()),
+                                    }
+                                };
+                                match first_poll(call).await {
+                                    Started::Done(outcome) => {
+                                        push_parallel_outcome(&mut errors, outcome);
+                                    }
+                                    Started::Pending(rest) => {
+                                        set.spawn_on(rest, handle);
+                                    }
+                                }
+                                continue;
+                            }
+                            let call = async move {
+                                let _flights = flights;
+                                let inv = owned.inv();
+                                let ids: Vec<&str> = batch_entries
+                                    .iter()
+                                    .filter_map(|e| match &e.body {
+                                        Body::Remote(r) => r.id(),
+                                        _ => None,
+                                    })
+                                    .collect();
+                                let Body::Remote(first_remote) = &batch_entries[0].body else {
+                                    unreachable!()
+                                };
+                                if let Some(fut) = first_remote.call_batch(
+                                    &ids,
+                                    RemoteCall {
+                                        inv: &inv,
+                                        next: None,
+                                    },
+                                ) {
+                                    return match caught(CatchUnwind::new(fut).await) {
+                                        Ok(_) => ParallelOutcome::None,
+                                        Err(err) => flatten_parallel_err(start_idx, err),
+                                    };
+                                }
+                                // A batch this side cannot make: every entry is
+                                // its own outcome, as if there were no batch, so
+                                // one listener's failure is not the others'.
+                                let mut batch_errs = Vec::new();
+                                for (offset, entry) in batch_entries.iter().enumerate() {
+                                    if let Err(err) = call_async::<METRICS>(entry, &inv, None).await
+                                    {
+                                        batch_errs.push((start_idx + offset, err.shared()));
+                                    }
+                                }
+                                if batch_errs.is_empty() {
+                                    ParallelOutcome::None
+                                } else {
+                                    ParallelOutcome::Many(batch_errs)
+                                }
+                            };
+                            match first_poll(call).await {
+                                Started::Done(outcome) => {
+                                    push_parallel_outcome(&mut errors, outcome);
+                                }
+                                Started::Pending(rest) => {
+                                    set.spawn_on(rest, handle);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                pos += 1;
                 let Some(call_flight) = inv.bus.start_alone(entry) else {
                     continue;
                 };
@@ -1123,17 +1269,13 @@ pub(crate) async fn run_parallel<const METRICS: bool>(
                 let call = async move {
                     let _flight = call_flight;
                     let inv = owned.inv();
-                    (
-                        index,
-                        call_async::<METRICS>(&entry, &inv, None)
-                            .await
-                            .err()
-                            .map(Error::shared),
-                    )
+                    match call_async::<METRICS>(&entry, &inv, None).await {
+                        Ok(_) => ParallelOutcome::None,
+                        Err(err) => ParallelOutcome::One(index, err.shared()),
+                    }
                 };
                 match first_poll(call).await {
-                    Started::Done((idx, Some(err))) => errors.push((idx, err)),
-                    Started::Done((_, None)) => {}
+                    Started::Done(outcome) => push_parallel_outcome(&mut errors, outcome),
                     Started::Pending(rest) => {
                         set.spawn_on(rest, handle);
                     }
@@ -1144,8 +1286,7 @@ pub(crate) async fn run_parallel<const METRICS: bool>(
     drop(flight);
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((idx, Some(err))) => errors.push((idx, err)),
-            Ok((_, None)) => {}
+            Ok(outcome) => push_parallel_outcome(&mut errors, outcome),
             Err(error) => errors.push((usize::MAX, error.shared())),
         }
     }
@@ -1164,6 +1305,30 @@ pub(crate) async fn run_parallel<const METRICS: bool>(
     }
 }
 
+/// The entries of one remote group, started once each: the listener ids a
+/// batch sends, and the entries that admitted the call, in order. A batch
+/// that is not taken calls these entries one by one, so a call falls back to
+/// single invocations without counting any entry twice (`Entry::calls`).
+fn start_group<'a>(
+    bus: &EventBus,
+    flight: &mut DispatchFlight<'a>,
+    group: &'a [Arc<Entry>],
+) -> (Vec<&'a str>, Vec<&'a Arc<Entry>>) {
+    let mut ids = Vec::with_capacity(group.len());
+    let mut started = Vec::with_capacity(group.len());
+    for entry in group {
+        if bus.start(entry, flight) {
+            started.push(entry);
+            if let Body::Remote(remote) = &entry.body {
+                if let Some(id) = remote.id() {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    (ids, started)
+}
+
 pub(crate) async fn run_serial<'a, const METRICS: bool>(
     inv: &'a Inv<'a>,
     entries: &'a [Arc<Entry>],
@@ -1171,7 +1336,57 @@ pub(crate) async fn run_serial<'a, const METRICS: bool>(
     let mut flight = DispatchFlight::new(inv.dispatch, entries.len());
     let slot = InlineSlot::new();
     tokio::pin!(slot);
-    for entry in entries {
+    let mut pos = 0usize;
+    while pos < entries.len() {
+        if !METRICS && !entries[pos].once {
+            if let Body::Remote(first) = &entries[pos].body {
+                if let Some(key) = first.batch_key() {
+                    let mut end = pos + 1;
+                    while end < entries.len() && !entries[end].once {
+                        match &entries[end].body {
+                            Body::Remote(r) if r.batch_key() == Some(key) && r.id().is_some() => {
+                                end += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if end - pos >= 2 && first.id().is_some() {
+                        let (ids, started) = start_group(inv.bus, &mut flight, &entries[pos..end]);
+                        pos = end;
+                        let batch = if ids.len() >= 2 {
+                            started.first().and_then(|entry| match &entry.body {
+                                Body::Remote(first) => {
+                                    first.call_batch(&ids, RemoteCall { inv, next: None })
+                                }
+                                _ => None,
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(fut) = batch {
+                            let out = caught(CatchUnwind::new(fut).await)?;
+                            if let Some(value) = out {
+                                if !value.is_no_result() {
+                                    return Ok(Some(value));
+                                }
+                            }
+                            continue;
+                        }
+                        // One listener with an id, or a batch this side cannot
+                        // make: the entries it started are called one by one.
+                        for entry in started {
+                            match call_async::<METRICS>(entry, inv, None).await? {
+                                Some(value) if !value.is_no_result() => return Ok(Some(value)),
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        let entry = &entries[pos];
+        pos += 1;
         if !inv.bus.start(entry, &mut flight) {
             continue;
         }
@@ -1189,7 +1404,66 @@ pub(crate) fn run_bail<const METRICS: bool>(
     entries: &[Arc<Entry>],
 ) -> Result<Option<Value>, Error> {
     let mut flight = DispatchFlight::new(inv.dispatch, entries.len());
-    for entry in entries {
+    let mut pos = 0usize;
+    while pos < entries.len() {
+        if !METRICS && !entries[pos].once {
+            if let Body::Remote(first) = &entries[pos].body {
+                if first.kind() != ListenerKind::Async {
+                    if let Some(key) = first.batch_key() {
+                        let mut end = pos + 1;
+                        while end < entries.len() && !entries[end].once {
+                            match &entries[end].body {
+                                Body::Remote(r)
+                                    if r.kind() != ListenerKind::Async
+                                        && r.batch_key() == Some(key)
+                                        && r.id().is_some() =>
+                                {
+                                    end += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if end - pos >= 2 && first.id().is_some() {
+                            let (ids, started) =
+                                start_group(inv.bus, &mut flight, &entries[pos..end]);
+                            pos = end;
+                            let batch = if ids.len() >= 2 {
+                                started.first().and_then(|entry| match &entry.body {
+                                    Body::Remote(first) => Some((&entry.ctx, first)),
+                                    _ => None,
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some((ctx, first_remote)) = batch {
+                                if let Some(out) = user_call(ctx, || {
+                                    Ok(first_remote.call_batch_sync(&ids, RemoteSyncCall { inv }))
+                                })? {
+                                    match out? {
+                                        Some(value) if !value.is_no_result() => {
+                                            return Ok(Some(value))
+                                        }
+                                        _ => continue,
+                                    }
+                                }
+                            }
+                            // One listener with an id, or a batch this side
+                            // cannot make: the entries it started are called
+                            // one by one.
+                            for entry in started {
+                                match call_sync::<METRICS>(entry, inv, None)? {
+                                    Some(value) if !value.is_no_result() => return Ok(Some(value)),
+                                    _ => {}
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let entry = &entries[pos];
+        pos += 1;
         if !inv.bus.start(entry, &mut flight) {
             continue;
         }

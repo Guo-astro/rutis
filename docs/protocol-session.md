@@ -2,7 +2,7 @@
 
 [English](protocol-session.en.md)
 
-状态：现行规格。日期：2026-11-19（首版 2026-11-09；2026-11-18 加入协议 5：`ack` 帧、`SESS-57`、`SESS-61`、§8 与 G3；本次加入 `chunk` 帧与 `chunked` 能力：`SESS-84`–`SESS-88`、§2.5 与 G8）。
+状态：现行规格。日期：2026-12-11（首版 2026-11-09；2026-11-18 加入协议 5：`ack` 帧、`SESS-57`、`SESS-61`、§8 与 G3；2026-11-19 加入 `chunk` 帧与 `chunked` 能力：`SESS-84`–`SESS-88`、§2.5 与 G8；本次加入 `binary-v1`、`settled-invoke` 与 `events-batch` 能力：`SESS-89`–`SESS-96`、§2.6、§3.1 与 G9）。
 议题：[#635](https://github.com/arcships/rutis/issues/635)，属于 [#183](https://github.com/arcships/rutis/issues/183) 第四步；执行计划见 [0.22 形式化覆盖执行计划](plan/formal-verification-0.22.md) WS2。追踪与验证词汇见[会话追踪契约](formal-trace.md)。
 
 本文是会话层唯一的现行规格：两端在一条通道上交换什么、出错和取消时发生什么、哪些消息只让一次调用失败、哪些结束整个会话。行、服务公告、事件、身份认证、重连退避和运行时监督不在本文范围内；它们各自有现行规格：行与宿主服务的租约、行的结束与失败见[行协议规格](protocol-rows.md)，事件见[事件协议](design-events-protocol-2026-10-18.md)，远端租约与重连见[远端租约模型](../specs/remote-lease/README.md)与[远程会话设计](design-remote-session-2026-10-28.md)。本文也是 #634 追踪表 `session` 分区的抽取来源。
@@ -20,7 +20,7 @@
 ## 1. 范围与承载
 
 - `SESS-1` **当前。** 一个会话跑在一条 [`Channel`](https://github.com/arcships/rutis/blob/main/crates/rutis-bridge/src/channel/mod.rs) 上：一条有序、可靠、双工的消息流，保留消息边界，移动不透明字节。通道不懂帧、调用或引用。`crates/rutis-bridge/src/channel/mod.rs:1-9,20-48`
-- `SESS-2` **当前。** 每条消息是一个 UTF-8 JSON 对象，带 `op` 标签；会话层负责编码、解码和错误映射。读取顺序就是到达顺序，一次一帧。`crates/rutis-bridge/src/session/rpc.rs:1557-1570,3207-3216`
+- `SESS-2` **当前。** 每条消息是一帧，带 `op` 标签：JSON 会话里是一个 UTF-8 JSON 对象，`binary-v1` 会话里是 §2.6 的二进制帧。会话层负责编码、解码和错误映射。读取顺序就是到达顺序，一次一帧。`crates/rutis-bridge/src/session/rpc.rs:1557-1570,3207-3216`
 - `SESS-3` **当前。** 协议版本是 5（`ENDPOINT_PROTOCOL`）。Rust、Node、Bun、Python、Go、Swift、Kotlin 使用同一个常量；WebSocket 子协议是 `rutis.5`。`crates/rutis-bridge/src/session/mod.rs:9-14`；`node/rutis-runtime/src/session.mjs:58`；`bun/rutis-bun/src/session.ts:57`；`python/rutis/rutis/peer.py:42`；`go/rutis/internal/peer/peer.go:34`；`swift/rutis/Sources/Rutis/Session/Peer.swift:13`；`kotlin/rutis/rutis/src/shared/kotlin/arcships/rutis/internal/peer/Peer.kt:42`；`crates/rutis-host/src/connect/listen.rs:74,408`
 - `SESS-4` **当前。** 每个会话有两个端点 id（自报的 `endpoint`），每端的调用号以本端 id 为前缀。id 在一个部署内唯一，由部署保证；同一 id 的新连接顶替旧连接属于连接层规则，不在本文。`crates/rutis-bridge/src/channel/mod.rs:77-109`；`crates/rutis-bridge/src/session/rpc.rs:1493-1499,2443-2489`
 - `SESS-5` **当前。** 重连产生新会话。旧会话的调用、引用和迟到帧不进入新会话；旧状态不延续。`docs/formal-trace.md` §3.0；`crates/rutis-bridge/tests/session/session_plugin.rs:182-270`
@@ -35,8 +35,8 @@
 | 帧 | 字段 | 含义 |
 | --- | --- | --- |
 | `hello` | `version: u32`；`endpoint?: string`；`implementation?: {name, version}`；`capabilities?: string[]` | 开场的问候。`version` 必填，其余三个字段可缺省；接收方要求 `endpoint` 合法存在（§4）。 |
-| `invoke` | `id: string`；`path: string[]`；`target: string`；`method: string`；`args: WireValue`；`sync?: bool`；`awaited?: bool` | 调用服务方法。`target` 为空时是控制操作（`events.*`、`rows.*` 等）。 |
-| `call` | `id`；`path`；`reference: u64`；`method?: string`；`args: WireValue`；`sync?: bool`；`awaited?: bool` | 调用函数引用；带 `method` 时调用对象引用的方法。 |
+| `invoke` | `id: string`；`path: string[]`；`target: string`；`method: string`；`args: WireValue`；`sync?: bool`；`awaited?: bool`；`settled?: bool` | 调用服务方法。`target` 为空时是控制操作（`events.*`、`rows.*` 等）。 |
+| `call` | `id`；`path`；`reference: u64`；`method?: string`；`args: WireValue`；`sync?: bool`；`awaited?: bool`；`settled?: bool` | 调用函数引用；带 `method` 时调用对象引用的方法。 |
 | `get` | `id`；`path`；`reference: u64`；`property: string`；`sync?: bool`；`awaited?: bool` | 读取对象引用的实时属性。 |
 | `await` | `id`；`path`；`reference: u64`；`sync?: bool`；`awaited?: bool` | 等待一个异步结果引用。 |
 | `return` | `id: string`；`value: WireValue` | 调用的结果。 |
@@ -44,9 +44,9 @@
 | `release` | `reference: u64`；`count: u64` | 归还引用的授予次数（§6）。 |
 | `cancel` | `id: string` | 调用方放弃调用 `id`（§7）。 |
 | `ack` | `id: string` | 被调方已结算对调用 `id` 的取消：不会再为它发 `return`/`throw`（§7）。 |
-| `chunk` | `transfer: string`；`seq: u64`；`last: bool`；`data: string` | 整帧的一片（§2.5）。不是 `Frame` 的变体，在 `Frame` 解码之前读取。 |
+| `chunk` | `transfer: string`；`seq: u64`；`last: bool`；`data: string` | 整帧的一片（§2.5）。不是 `Frame` 的变体，在 `Frame` 解码之前读取。`binary-v1` 会话里它是二进制帧，`data` 是原始字节（§2.6）。 |
 
-`SESS-7` **当前。** `sync` 缺省为 `false`，为 `false` 时不写到线上。`awaited` 缺省为 `true`，为 `true` 时不写到线上：只有“发出后不等结果”的调用写 `awaited: false`（`SESS-83`）。`hello` 的 `endpoint`、`implementation`、`capabilities` 与 `throw` 的 `graph` 在缺省时不写。`crates/rutis-bridge/src/session/protocol.rs:157-221`
+`SESS-7` **当前。** `sync` 缺省为 `false`，为 `false` 时不写到线上。`awaited` 缺省为 `true`，为 `true` 时不写到线上：只有“发出后不等结果”的调用写 `awaited: false`（`SESS-83`）。`settled` 缺省为 `false`，为 `false` 时不写到线上（`SESS-92`）。`hello` 的 `endpoint`、`implementation`、`capabilities` 与 `throw` 的 `graph` 在缺省时不写。`crates/rutis-bridge/src/session/protocol.rs:157-221`
 
 `SESS-8` **当前。** `path` 的每个条目是一个调用号：`<endpoint>:<n>`，或转发后带会话标签的条目（§5.2）。`path` 是本帧所属的调用链，不是自由字段。`crates/rutis-bridge/src/session/rpc.rs:2739-2742`；[会话标签设计](design-session-tags-2026-10-12.md) §二
 
@@ -70,7 +70,7 @@
 
 ### 2.3 格式
 
-`SESS-12` **当前。** 只有一种线格式：端点格式、协议 5。调用号总是 `<endpoint>:<n>`；不存在不带端点前缀的调用号，也没有第二种 `hello`。`crates/rutis-bridge/src/session/mod.rs:9-14`；[迁移到 0.19](migration-0.19.md)「一起升级」；`crates/rutis-bridge/src/session/rpc.rs:1493-1499,2456-2462`
+`SESS-12` **当前。** 只有一种线格式：端点格式、协议 5。调用号总是 `<endpoint>:<n>`；不存在不带端点前缀的调用号，也没有第二种 `hello`。`binary-v1`（§2.6）是同一格式的第二种编码，不是第二种格式：调用号、帧词汇和全部规则不变。`crates/rutis-bridge/src/session/mod.rs:9-14`；[迁移到 0.19](migration-0.19.md)「一起升级」；`crates/rutis-bridge/src/session/rpc.rs:1493-1499,2456-2462`
 
 `SESS-13` **已取代。** issue #635 与旧设计里的两种格式：兼容格式 2（无端点、`node:n` / `rust:n` 调用号）与端点格式 3。0.19 起协议 4 只留端点格式；0.18 及更早的对端在握手时被拒，由各端同时升级到 0.19 解决。`docs/migration-0.19.md`「一起升级」；`crates/rutis-bridge/src/session/rpc.rs:2456-2462`
 
@@ -78,7 +78,7 @@
 
 ### 2.4 能力
 
-`SESS-15` **当前。** 能力是 `hello.capabilities` 里的字符串；能力声明的是“这一端能做什么”，不是权限。会话层读取四类：`value-<tag>`（能否发某种值）、`reentrant-sync` 与 `sync-stack`（同步等待图里的运行时形状）、`chunked`（能否重组 `chunk` 帧，§2.5）。插件与挂载层读取 `node`、`runtime`、`plugins`。能力只是声明：没有“必需能力”列表，缺少某种能力时的处理在用到它的那一层（`SESS-25`）。`crates/rutis-bridge/src/session/rpc.rs:1154-1178,1590-1611,2204-2214`；`crates/rutis-bridge/src/session/plugin/greet.rs:31-36`；`crates/rutis-bridge/src/session/plugin/mod.rs:352,368`；`docs/guarantees.md` 的 `bridge/sync-wait-cycle-refused`
+`SESS-15` **当前。** 能力是 `hello.capabilities` 里的字符串；能力声明的是“这一端能做什么”，不是权限。会话层读取这些能力：`value-<tag>`（能否发某种值）、`reentrant-sync` 与 `sync-stack`（同步等待图里的运行时形状）、`chunked`（能否重组 `chunk` 帧，§2.5）、`binary-v1`（是否改用二进制线格式，§2.6）、`settled-invoke`（能否要求一次往返结算，§5.4）与 `events-batch`（能否批量调用远端监听器，§3.1）。插件与挂载层读取 `node`、`runtime`、`plugins`。能力只是声明：没有“必需能力”列表，缺少某种能力时的处理在用到它的那一层（`SESS-25`）。`crates/rutis-bridge/src/session/rpc.rs:1154-1178,1590-1611,2204-2214`；`crates/rutis-bridge/src/session/plugin/greet.rs:31-36`；`crates/rutis-bridge/src/session/plugin/mod.rs:352,368`；`docs/guarantees.md` 的 `bridge/sync-wait-cycle-refused`
 
 | 能力 | 声明者 | 含义 |
 | --- | --- | --- |
@@ -90,6 +90,9 @@
 | `plugins` | Rust；Node/Bun 作为宿主时 | 这一端收插件定义值。`crates/rutis-bridge/src/session/rpc.rs:918-922`；`docs/guarantees.md` 的 `bridge/plugin-values` |
 | `value-<tag>` | 所有实现，十种 | 这一端收该种带标记的值。`crates/rutis-bridge/src/session/rpc.rs:904-917` |
 | `chunked` | 所有实现：Rust（`rutis-bridge`）、Node、Bun、Python、Go、Swift、Kotlin | 这一端重组 `chunk` 帧，超限的整帧可分片发来（§2.5，`SESS-85`）。`crates/rutis-bridge/src/session/rpc.rs` 的 `Endpoint::rust`；`node/rutis-runtime/src/session.mjs` 的 `CAPABILITIES`；`bun/rutis-bun/src/session.ts` 的 `CAPABILITIES`；`python/rutis/rutis/peer.py` 的 `CAPABILITIES`；`go/rutis/internal/runtime/serve.go` 的 `Capabilities` 与 `go/rutis/internal/peer/peer.go` 的 `TestCapabilities`；`swift/rutis/Sources/Rutis/Session/Peer.swift` 的 `runtimeCapabilities`；`kotlin/rutis/rutis/src/shared/kotlin/arcships/rutis/internal/peer/Peer.kt` 的 `SESSION_CAPABILITIES` |
+| `binary-v1` | Rust（`rutis-bridge`） | 这一端使用 `binary-v1` 二进制线格式；两端都声明并在读到问候后才切换（§2.6，`SESS-89`）。`crates/rutis-bridge/src/session/rpc.rs` 的 `Endpoint::rust`；`crates/rutis-bridge/src/session/wire_bin/mod.rs` 的 `CAPABILITY` |
+| `settled-invoke` | Rust、Node、Bun、Python | 这一端接受 `invoke`/`call` 上的 `settled: true`，在本调用上结算被调方返回的 promise（§5.4，`SESS-92`）。`crates/rutis-bridge/src/session/rpc.rs` 的 `Endpoint::rust`；`node/rutis-runtime/src/session.mjs` 的 `CAPABILITIES`；`bun/rutis-bun/src/session.ts` 的 `CAPABILITIES`；`python/rutis/rutis/peer.py` 的 `CAPABILITIES` |
+| `events-batch` | Rust、Node、Bun、Python | 这一端接受 `events.call_batch`，一次往返调用一段连续的远端监听器（§3.1，`SESS-94`）。`crates/rutis-bridge/src/session/rpc.rs` 的 `Endpoint::rust`；`crates/rutis-bridge/src/session/rpc/codec/mod.rs` 的 `supports_events_batch`；`node/rutis-runtime/src/events.mjs` 的 `callBatch`；`bun/rutis-bun/src/events.mjs` 的 `callBatch`；`python/rutis/rutis/runner.py` 的 `_call_batch` |
 
 `SESS-16` **已取代。** 能力 `sync-wait`、`events-v2` 和 `objects`。协议 4 的实现里没有这三个常量；对象引用对所有协议 4 实现都可传（§6.2）。`sync-wait` 与 `events-v2` 属于 0.18 及更早的协商；`objects` 是 0.18 的对象能力（[对象引用](design-object-refs-2026-10-27.md) §三）。协议 4 的实现不再声明或检查这三个能力。
 
@@ -97,19 +100,52 @@
 
 ### 2.5 跨帧的整帧
 
-`SESS-84` **当前。** 超过通道单条消息上限的帧可以由一串 `chunk` 帧承载。`chunk` 帧不是 `Frame` 的变体：它在 `Frame` 解码之前由会话读取层处理，字段是 `transfer: string`（`<发送端 endpoint>:<n>`，发送端在会话内从 1 递增、非空）、`seq: u64`（从 0 开始逐个加一）、`last: bool`、`data: string`（原帧 UTF-8 JSON 字节的一片，base64，RFC 4648 §4，带填充、规范形式、无空白）。所有片的 `data` 依次拼接就是那条消息。`hello` 永远不分片。`chunk` 的字段类型不对、多了字段、或 `seq` 不从 0 开始，都是畸形帧（§8）。`crates/rutis-bridge/src/session/chunks.rs` 的 `Chunk`；`node/rutis-runtime/src/session.mjs` 的 `#receiveChunk`；`bun/rutis-bun/src/session.ts` 的 `#receiveChunk`；`python/rutis/rutis/peer.py` 的 `_receive_chunk`；`go/rutis/internal/peer/chunks.go` 的 `receiveChunk`；`swift/rutis/Sources/Rutis/Session/Peer.swift` 的 `acceptChunk`；`kotlin/rutis/rutis/src/shared/kotlin/arcships/rutis/internal/peer/Peer.kt` 的 `receiveChunk`
+`SESS-84` **当前。** 超过通道单条消息上限的帧可以由一串 `chunk` 帧承载。`chunk` 帧不是 `Frame` 的变体：它在 `Frame` 解码之前由会话读取层处理，字段是 `transfer: string`（`<发送端 endpoint>:<n>`，发送端在会话内从 1 递增、非空）、`seq: u64`（从 0 开始逐个加一）、`last: bool`、`data: string`（原帧 UTF-8 JSON 字节的一片，base64，RFC 4648 §4，带填充、规范形式、无空白）。所有片的 `data` 依次拼接就是那条消息。`hello` 永远不分片。两端声明了 `binary-v1` 时，`chunk` 帧按 §2.6 的二进制布局发送：`data` 是原始字节而不是 base64，`transfer`、`seq`、`last` 与本节其余规则不变。`chunk` 的字段类型不对、多了字段、或 `seq` 不从 0 开始，都是畸形帧（§8）。`crates/rutis-bridge/src/session/chunks.rs` 的 `Chunk`；`node/rutis-runtime/src/session.mjs` 的 `#receiveChunk`；`bun/rutis-bun/src/session.ts` 的 `#receiveChunk`；`python/rutis/rutis/peer.py` 的 `_receive_chunk`；`go/rutis/internal/peer/chunks.go` 的 `receiveChunk`；`swift/rutis/Sources/Rutis/Session/Peer.swift` 的 `acceptChunk`；`kotlin/rutis/rutis/src/shared/kotlin/arcships/rutis/internal/peer/Peer.kt` 的 `receiveChunk`
 
 `SESS-85` **当前。** 能力 `chunked` 声明“这一端能重组 `chunk` 帧”。只有本端与对端都在 `hello.capabilities` 里声明了它，发送方才把超限的帧切片；否则保持 §10 的超限错误，帧不写出。0.23 的七种实现都声明它：Rust（`rutis-bridge`）、Node、Bun、Python、Go、Swift、Kotlin。更早的构建不声明，因此与它们的会话保持 16 MiB 行为，也不会收到 `chunk` 帧。读取 `chunk` 的一端要求对端声明过：没有声明却发来 `chunk` 是传输错误。`crates/rutis-bridge/src/session/rpc.rs` 的 `Endpoint::rust`、`send_limit`、`accept_chunk`；`node/rutis-runtime/src/session.mjs` 的 `CAPABILITIES`、`#chunking`；`bun/rutis-bun/src/session.ts` 的 `CAPABILITIES`、`#chunking`；`python/rutis/rutis/peer.py` 的 `CAPABILITIES`、`_chunking`；`go/rutis/internal/peer/chunks.go` 的 `chunkingLocked`；`swift/rutis/Sources/Rutis/Session/Peer.swift` 的 `runtimeCapabilities`、`chunks`；`kotlin/rutis/rutis/src/shared/kotlin/arcships/rutis/internal/peer/Peer.kt` 的 `SESSION_CAPABILITIES`、`chunking`
 
 `SESS-86` **当前。** 发送方在整帧字节数超过通道的单条消息上限（Rust 是 `Sender::max_message()`，Node、Bun、Go、Swift 是 `maxMessage`，Python 是 `_max_message()`，Kotlin 是 `channelLimit`，都与所在通道一致）且双方声明了 `chunked` 时切片：每片至多 8 MiB（8388608 字节），并按通道上限与该 `chunk` 帧实际序列化的元数据（`transfer`、`seq`、`last`）缩小，使单个 `chunk` 帧装得下通道的一条消息；片长算出来为 0 时不切片。编码后的 `chunk` 仍超过上限（防护，正常不会发生）时不交给通道，以传输错误结束会话并说出帧大小和上限。一帧的所有 `chunk` 帧在出站顺序里连续，中间没有别的帧；同一时刻只有一个传输。整帧超过会话的 `max_transfer`（默认 256 MiB，268435456 字节）时不发送，按 `SESS-71` 只让这次调用失败，`limit` 为配置值。`crates/rutis-bridge/src/session/chunks.rs` 的 `CHUNK_SIZE`、`frame_room`、`slice_size`、`Chunk::frames`；`node/rutis-runtime/src/session.mjs` 的 `#transmit`；`bun/rutis-bun/src/session.ts` 的 `#transmit`；`python/rutis/rutis/peer.py` 的 `_transmit`；`go/rutis/internal/peer/chunks.go` 的 `writeChunkedLocked`；`swift/rutis/Sources/Rutis/Session/Peer.swift` 的 `write(_:chunks:)`；`kotlin/rutis/rutis/src/shared/kotlin/arcships/rutis/internal/peer/Peer.kt` 的 `transmit`
 
-`SESS-87` **当前。** 接收方按 `transfer` 缓冲：`seq` 必须从 0 逐个加一，进行中已有另一个 `transfer`（同一时刻至多一个未完成传输）、累计超过会话的 `max_transfer`、`data` 不是规范 base64、`last` 不是布尔或字段类型不对，都以传输错误结束会话（`chunk` 不属于任何调用，没有更小的失败范围）；问候之前收到 `chunk` 是 `request before protocol handshake`。只有 `last` 到达、拼接和解析都成功之后，帧才交给会话；重组出的帧与整条到达的帧完全同权（深度、未知字段、调用号、引用、取消规则不变），且不能本身又是 `chunk` 帧。会话结束时未完成的传输随会话丢弃，从不派发、从不回复。`crates/rutis-bridge/src/session/chunks.rs` 的 `Reassembly::accept`；`crates/rutis-bridge/src/session/rpc.rs` 的读线程与 `accept_chunk`；`node/rutis-runtime/src/session.mjs` 的 `#receiveChunk`；`bun/rutis-bun/src/session.ts` 的 `#receiveChunk`；`python/rutis/rutis/peer.py` 的 `_receive_chunk`；`go/rutis/internal/peer/chunks.go` 的 `receiveChunk`；`swift/rutis/Sources/Rutis/Session/Peer.swift` 的 `acceptChunk`；`kotlin/rutis/rutis/src/shared/kotlin/arcships/rutis/internal/peer/Peer.kt` 的 `receiveChunk`
+`SESS-87` **当前。** 接收方按 `transfer` 缓冲：`seq` 必须从 0 逐个加一，进行中已有另一个 `transfer`（同一时刻至多一个未完成传输）、累计超过会话的 `max_transfer`、`data` 不是规范 base64（二进制 `chunk` 帧没有这一项：它的 `data` 是原始字节，见 §2.6）、`last` 不是布尔或字段类型不对，都以传输错误结束会话（`chunk` 不属于任何调用，没有更小的失败范围）；问候之前收到 `chunk` 是 `request before protocol handshake`。只有 `last` 到达、拼接和解析都成功之后，帧才交给会话；重组出的帧与整条到达的帧完全同权（深度、未知字段、调用号、引用、取消规则不变），且不能本身又是 `chunk` 帧。会话结束时未完成的传输随会话丢弃，从不派发、从不回复。`crates/rutis-bridge/src/session/chunks.rs` 的 `Reassembly::accept`；`crates/rutis-bridge/src/session/rpc.rs` 的读线程与 `accept_chunk`；`node/rutis-runtime/src/session.mjs` 的 `#receiveChunk`；`bun/rutis-bun/src/session.ts` 的 `#receiveChunk`；`python/rutis/rutis/peer.py` 的 `_receive_chunk`；`go/rutis/internal/peer/chunks.go` 的 `receiveChunk`；`swift/rutis/Sources/Rutis/Session/Peer.swift` 的 `acceptChunk`；`kotlin/rutis/rutis/src/shared/kotlin/arcships/rutis/internal/peer/Peer.kt` 的 `receiveChunk`
+
+### 2.6 二进制线格式（binary-v1）
+
+`SESS-89` **当前。** 能力 `binary-v1`（`crates/rutis-bridge/src/session/wire_bin/mod.rs` 的 `CAPABILITY`，在 `crates/rutis-bridge/src/session/rpc.rs` 重导出为 `BINARY_V1`）。今天只有 Rust（`rutis-bridge`）声明它：`Endpoint::rust` 的能力表里有它；Node、Bun、Python 声明 `settled-invoke` 与 `events-batch`，但不声明 `binary-v1`，Go、Swift、Kotlin 三个都不声明。所以二进制线格式只用于两个 Rust 会话之间。协商：两端都声明时 `Connection::greet` 才启用（`self.declares(BINARY_V1) && self.supports(BINARY_V1)`），并把 `Outgoing::EnableBinaryFraming` 排进写队列；读线程在读完对端问候后调用 `receiver.enable_binary_framing()`，从下一帧起接受二进制帧。通道不支持切换（`Sender`/`Receiver` 的 `supports_binary_framing` 为假）时，本端在问候前就把 `binary-v1` 从 `hello.capabilities` 里去掉，对端因此不会启用。`crates/rutis-bridge/src/session/rpc.rs` 的 `BINARY_V1`、`Endpoint::rust`、`greet`、`open_with`、`Outgoing::EnableBinaryFraming`；`crates/rutis-bridge/src/session/wire_bin/mod.rs` 的 `CAPABILITY`；`node/rutis-runtime/src/session.mjs` 的 `CAPABILITIES`；`bun/rutis-bun/src/session.ts` 的 `CAPABILITIES`；`python/rutis/rutis/peer.py` 的 `CAPABILITIES`
+
+`SESS-90` **当前。** 二进制帧以魔数 `0x01` 开头（`MAGIC`；JSON 文本帧以 `{`，即 `0x7B` 开头，读取方据此区分），随后是一字节 `op`：`invoke` 1、`call` 2、`get` 3、`await` 4、`return` 5、`throw` 6、`release` 7、`cancel` 8、`ack` 9、`chunk` 10。字符串是 varint 字节长度加 UTF-8；有符号整数是 zigzag varint，无符号整数是 varint，浮点是 8 字节小端 IEEE 754。`invoke`、`call`、`get`、`await` 在 `op` 之后有一个标志字节：`sync` 1、`!awaited` 2、`settled` 4（只有 `invoke`/`call` 会置 `settled`）。`args` 与 `value` 是带标签的值，标签见下表。`bytes` 以原始字节跨过，不做 Base64。超过通道上限的二进制帧由一串二进制 `chunk` 帧承载：每片的 `data` 是原帧字节的原始一片，片长按通道上限与 `chunk` 的元数据计算（`chunk_slice_size`），由 `encode_chunk` 写出；读取方在 `decode_incoming` 里识别 `chunk` 并重组。`hello` 永远是 JSON 文本帧，从不按二进制编码。`crates/rutis-bridge/src/session/wire_bin/mod.rs` 的 `MAGIC`、`OP_INVOKE`–`OP_CHUNK`、`FLAG_SYNC`、`FLAG_NOT_AWAITED`、`FLAG_SETTLED`、`VAL_*`；`crates/rutis-bridge/src/session/wire_bin/encode.rs` 的 `call_flags`、`encode_value`、`encode_chunk`、`chunk_slice_size`；`crates/rutis-bridge/src/session/wire_bin/decode.rs` 的 `Reader`、`decode_incoming`；`crates/rutis-bridge/src/session/rpc/codec/decode.rs` 的 `accept_raw_chunk`
+
+| 标签 | 类型 | 含义 |
+| --- | --- | --- |
+| 0 | `undefined` | 未给出的值（作为整体参数或结果时）。 |
+| 1 | `null` | JSON `null`。 |
+| 2、3 | `false`、`true` | JSON 布尔。 |
+| 4、5 | i64、u64 | 有符号整数（zigzag varint）、无符号整数（varint）。 |
+| 6 | f64 | 8 字节小端浮点。 |
+| 7 | string | varint 长度加 UTF-8。 |
+| 8 | bytes | varint 长度加原始字节，不做 Base64。 |
+| 9、10 | array、object | 纯 JSON 数组与对象。 |
+| 11、12 | list、record | 可含引用的列表与记录（对应 `WireValue` 的 `list`、`record`）。 |
+| 13 | reference | `{id, home, kind, origin}`。 |
+| 14 | signal | 本次调用的 `AbortSignal`。 |
+| 15–18 | instant、datetime、date、time | 各自的文本。 |
+| 19、20 | map、set | 映射与集合。 |
+| 21–23 | bigint、decimal、uuid | 各自的文本（uuid 是 16 字节）。 |
+
+`SESS-91` **当前。** 对端没有声明 `binary-v1` 时，本端从不发二进制帧：会话继续写 JSON 文本帧，与加入这个能力之前的协议 5 完全一样。切换只发生在读到对端问候之后；此前已经排队的帧仍然是 JSON，`hello` 本身也是 JSON。二进制帧被截断、varint 溢出、魔数不对、值标签或引用种类不认识，都以传输错误结束会话（`Reader::byte`/`Reader::bytes` 的文字是 `truncated binary frame`，`Reader::varint` 是 `varint overflow`）。没有切换的会话里，JSON 读取和写入不变，包括零 DOM 的 `parse_incoming`、`parse_frame_fast`、`deeper_than_fast`，以及 `write_invoke_json`/`write_call_json`/`write_return_json`；未知字段（`#635`）与 208 层深度上限（`#279`）的规则也不变。`crates/rutis-bridge/src/session/wire_json/mod.rs` 的 `parse_incoming`、`parse_frame_fast`、`deeper_than_fast`、`write_invoke_json`、`write_call_json`、`write_return_json`；`crates/rutis-bridge/src/session/wire_bin/decode.rs` 的 `Reader::byte`、`Reader::bytes`、`Reader::varint`、`decode_incoming`；`crates/rutis-bridge/src/session/rpc.rs` 的 `open_with`、读线程
 
 ## 3. 帧的顺序与处理
 
 `SESS-18` **当前。** 一个通道上的帧一次处理一个，按到达顺序。调用可以在各自的任务、线程或栈上并发执行；帧的读取和调用号接纳是串行的。`crates/rutis-bridge/src/session/rpc.rs:1557-1570,2792-2839`；`go/rutis/internal/peer/peer_test.go:55-58`
 
 `SESS-19` **当前。** `events.*` 与 `rows.ended` 按帧序进入会话的有序队列；表变更和 `emit` 就地按顺序执行，其余模式按顺序开始。这是事件协议的规则在会话层的落点；本文只规定它们不破坏帧序。`crates/rutis-bridge/src/session/rpc.rs:1244-1283,2767-2884`
+
+### 3.1 事件的批量调用（events-batch）
+
+`SESS-94` **当前。** 能力 `events-batch`（`crates/rutis-bridge/src/session/rpc.rs` 的 `EVENTS_BATCH`；协商结果由 `crates/rutis-bridge/src/session/rpc/codec/mod.rs` 的 `Connection::supports_events_batch` 读取）。两端都声明时，一次派发里的一段远端监听器可以由一个 `invoke` 帧调用：`target` 为空，`method` 为 `events.call_batch`，参数是一个记录 `{listeners: string[], dispatch: string, own: bool, name: string, mode: "emit"|"bail"|"serial"|"parallel", args: WireValue[], sync?: true, signal?: AbortSignal}`；`listeners` 是这些监听器在对端会话里的 id，顺序就是注册顺序。请求由 `crates/rutis-bridge/src/events/hub.rs` 的 `WireEntry::request_batch` 构造；Rust link 由 `crates/rutis-bridge/src/events/link.rs` 的 `call_batch` 答复，Node/Bun 由 `node/rutis-runtime/src/events.mjs` / `bun/rutis-bun/src/events.mjs` 的 `callBatch` 答复，Python 由 `python/rutis/rutis/runner.py` 的 `_call_batch` 答复。答复与 `events.call` 同形：`bail`/`serial` 得到第一个结果，`parallel` 得到全部监听器跑完后的一次答复。
+
+`SESS-95` **当前。** 被合成一批的，是注册顺序里连续、至少两个、属于同一会话且同一来源的远端监听器（`crates/rutis/src/events/remote.rs` 的 `RemoteListener::batch_key`、`crates/rutis-bridge/src/events/hub.rs` 的 `WireEntry::batch_key`，后者返回 `Some(origin)`），用于一次派发，且每个都有对端 id；只有 `bail`、`serial`、`parallel` 三种模式会这样做（`crates/rutis/src/bus/run.rs` 的 `run_bail`、`run_serial`、`run_parallel`、`start_group`）。一次往返代替每个监听器一次。`bail` 与 `serial` 在第一个是结果的答复处结束；`parallel` 调用每个监听器，并按注册顺序把失败聚合成一个 `AggregateError`，调用方用 `crates/rutis-bridge/src/events/errors.rs` 的 `unpack_parallel_batch` 拆回 `ListenersFailed`。测试：`crates/rutis-bridge/tests/lang/event_hub.rs::bail_is_synchronous_everywhere`、`::parallel_failures_are_aggregated_in_registration_order`。
+
+`SESS-96` **当前。** 两端没有都声明 `events-batch` 时，`WireEntry::batch_key` 返回 `None`，`events.call_batch` 从不发出：每个监听器仍各发一次 `events.call`，与加入这个能力之前一样。一批的参数不能为对端编码（对端不收的某种值，`Error::Value`）时也不成批：`call_batch`/`call_batch_sync` 返回 `None`，派发退回逐个监听器调用，因此只有参数属于它的那个监听器失败；`run_bail`/`run_serial`/`run_parallel` 对每个已开始的条目只调用一次，`Entry::calls` 对每个条目只计一次。
 
 ## 4. 握手
 
@@ -182,6 +218,10 @@
 `SESS-43` **当前。** 业务错误只影响它的调用：被调方用 `throw` 结算该调用，会话和其他调用继续。错误图的形状不是协议错误；收到形状不对的图时，接收方只取名字和消息，不结束会话。`crates/rutis-bridge/src/session/rpc.rs:2633-2638,3029-3083`；`docs/guarantees.md` 的 `bridge/bad-values`、`bridge/error-codes`
 
 `SESS-44` **当前。** 发送方不能编码的值、对端不收的带标记值、超过通道上限的消息，都在发出前失败，只让这次调用失败；已经做出的引用授予回滚，帧不写出。`crates/rutis-bridge/src/session/rpc/crossing.rs:143-246`；`crates/rutis-bridge/src/session/rpc.rs:1892-1946,3063-3078`；`docs/guarantees.md` 的 `bridge/bad-values`
+
+`SESS-92` **当前。** 能力 `settled-invoke`（`crates/rutis-bridge/src/session/rpc.rs` 的 `SETTLED_INVOKE`）。两端都声明时，`invoke` 或 `call` 帧可以带 `settled: true`：它要求被调方，如果结果是一个 promise（异步结果引用），就在这次调用上结算它，把它的值直接作为 `return` 答复，而不是回一个引用让调用方再发 `await`。字段只出现在 `invoke`/`call` 上，`sync: true` 时不写（同步调用不需要第二次往返）。调用方入口是 `Connection::invoke_settled`，事件中枢的 `events.call`、`events.call_batch` 与服务公告用它。接收方只在双方都声明时把 `settled` 当已知字段（`crates/rutis-bridge/src/session/wire_json/frame_reader.rs` 的 `allow_settled`、`python/rutis/rutis/peer.py` 的 `_ALLOWED_SETTLED`）；Rust 的 `settle_inline`、Node/Bun 的 `#respond` 分支、Python `_execute` 的 `frame.get("settled") is True` 在值是 future 时把它的值答复在本调用上。`crates/rutis-bridge/src/session/rpc.rs` 的 `SETTLED_INVOKE`、`invoke_settled`、`settle_inline`、`send_with`；`crates/rutis-bridge/src/events/hub.rs` 的 `call_batch`；`crates/rutis-bridge/src/services.rs` 的 `invoke_settled`；测试 `crates/rutis-bridge/src/session/wire_json/tests.rs::settled_is_read_only_when_the_capability_is_known`；`node/rutis-runtime/src/session.mjs`、`bun/rutis-bun/src/session.ts` 的 `#request` 与 `#respond`；`python/rutis/rutis/peer.py` 的 `_request`、`_execute`
+
+`SESS-93` **当前。** 两端没有都声明 `settled-invoke` 时，发送方从不写 `settled`（`Connection::send_with` 里是 `settled && !synchronous`；Node 的 `#request` 与 Python 的 `_request` 也检查 `supports("settled-invoke")`）：回复照旧带引用，调用方用一次 `await` 往返结算它（Rust 的 `settle`）。把 `settled` 发给更旧的对端会按 `SESS-66` 作为未知字段只让这次调用失败——这正是要协商的原因。`crates/rutis-bridge/src/session/rpc.rs` 的 `send_with`、`invoke_settled`；`node/rutis-runtime/src/session.mjs` 的 `#request`；`bun/rutis-bun/src/session.ts` 的 `#request`；`python/rutis/rutis/peer.py` 的 `_request`
 
 `SESS-45` **明确不保证。** 协议没有调用截止时间；超时由调用方自己实现（`docs/design-protocol-plugin-mount.md` §3.1）。并发调用之间的开始顺序、执行顺序没有承诺，只有帧的读取顺序和事件操作的有序队列（§3）是承诺。
 
@@ -261,6 +301,7 @@
 | 帧的 JSON 嵌套超过 208 层，且看不出所属调用 | `frame nested deeper than 208 levels: …` | `crates/rutis-bridge/src/session/rpc.rs:2514-2561,3126-3134` |
 | 任一方向的消息超过通道上限 | 承载关闭通道，会话以传输错误结束 | `crates/rutis-bridge/src/pipe/lines.rs:141-168`；`crates/rutis-bridge/src/websocket/connection.rs:29,87-99` |
 | `chunk` 的 `seq`、`transfer`、`last`、`data` 不合规，对端未声明 `chunked`，重组超过 256 MiB，或嵌套 `chunk` | 会话结束，传输错误 | §2.5；`crates/rutis-bridge/src/session/chunks.rs`；`crates/rutis-bridge/src/session/rpc.rs` 的 `accept_chunk` |
+| 二进制帧被截断、varint 溢出、魔数不对、值标签或引用种类不认识 | 会话结束，传输错误 | `crates/rutis-bridge/src/session/wire_bin/decode.rs` 的 `Reader::byte`、`Reader::bytes`、`Reader::varint`、`decode_incoming` |
 
 ### 8.2 只让所属调用失败
 
@@ -272,6 +313,7 @@
 | `return` 的值本端解不开（缺能力或格式不对） | 等待中的调用以值错误失败；会话继续 | `crates/rutis-bridge/src/session/rpc.rs:2620-2631` |
 | 对不存在调用的 `cancel` | 忽略 | `crates/rutis-bridge/src/session/rpc/tests.rs:329-361` |
 | 已取消调用的迟到回复 | 丢弃并计数，不结束会话 | `crates/rutis-bridge/src/session/rpc.rs:2490-2501` |
+| `events.call_batch` 的参数不是记录、缺 `listeners`/`name`/`dispatch`/`mode`，或模式不认识 | 这次批量调用以 `throw` 失败；会话继续 | `crates/rutis-bridge/src/events/link.rs` 的 `call_batch`；`python/rutis/rutis/runner.py` 的 `_call_batch` |
 
 `SESS-64` **当前。** 共享的畸形帧矩阵有 27 个用例：`MALFORMED` 的 14 个单帧（语法、字段、`awaited` 类型错、未知引用、未知回复）和 `MALFORMED_SEQUENCES` 的 13 个多帧/顺序用例（握手前的请求、重复 `hello`、没有 `id` 的调用、未知引用的 `get`、已释放的引用、`release` 计数为 0 或超额、`cancel`/`ack`/`throw` 字段类型错、未知调用的 `throw`、`path` 含本帧 id、重复调用号）。用例要求会话以传输错误结束；除用例中有效调用欠下的回复外，对端不再回复。七种实现都有入口：Rust 走内存通道，其余走 Unix socket、loopback 或 WebSocket；Swift 的用例只在 macOS 上编译，由 CI 的 `runtimes-swift` 作业运行。`crates/rutis-bridge/src/session/testing.rs:151-392`；`crates/rutis-bridge/tests/lang/runtime_conformance.rs:452-633`；`docs/ci.md`「一致性矩阵」
 
@@ -287,7 +329,7 @@
 - `release`、`cancel`：没有调用可失败，忽略多余字段，按已知字段处理。
 - 握手前的调用、`id` 不是对端前缀、未知 `op`、缺 `id`、悬空回复/引用：仍按 §8 结束会话；无法定位调用的帧不能降级为调用级错误。
 
-实现：`crates/rutis-bridge/src/session/rpc.rs` 的 `parse_frame` / `reject_unknown_fields`；测试 `unknown_frame_fields_fail_only_their_call`、`an_unknown_field_in_hello_fails_the_handshake`。`awaited` 是调用帧的已知字段（`SESS-83`），不是未知字段；它的类型不是布尔值时按本节的“字段类型错”结束会话。
+实现：`crates/rutis-bridge/src/session/rpc.rs` 的 `parse_frame` / `reject_unknown_fields`；测试 `unknown_frame_fields_fail_only_their_call`、`an_unknown_field_in_hello_fails_the_handshake`。`awaited` 是调用帧的已知字段（`SESS-83`），`settled` 在双方声明了 `settled-invoke` 时也是（`SESS-92`），都不是未知字段；它们的类型不是布尔值时按本节的“字段类型错”结束会话。
 
 `SESS-67` **当前（全部七种）。** Rust、Node、Bun、Python、Go、Swift、Kotlin 都已实现 `SESS-66` 的调用级拒绝；`bridge/unknown-fields` 的验证列列出各实现的用例。
 
@@ -322,12 +364,12 @@
 | 编号 | 规则 | 状态 | 证据 |
 | --- | --- | --- | --- |
 | `SESS-1` | 会话是一条有序、可靠、双工、保留边界的消息流 | 当前 | `crates/rutis-bridge/src/channel/mod.rs:1-9,20-48` |
-| `SESS-2` | 每条消息一个 UTF-8 JSON 帧，按到达顺序一次一帧处理 | 当前 | `crates/rutis-bridge/src/session/rpc.rs:1557-1570,3207-3216` |
+| `SESS-2` | 每条消息一帧：JSON 会话是 UTF-8 JSON 对象，`binary-v1` 会话是二进制帧；按到达顺序一次一帧处理 | 当前 | `crates/rutis-bridge/src/session/rpc.rs:1557-1570,3207-3216` |
 | `SESS-3` | 协议 5，七种实现同一常量，WebSocket 子协议 `rutis.5` | 当前 | `crates/rutis-bridge/src/session/mod.rs:9-15` 与各实现常量 |
 | `SESS-4` | 两个端点 id，调用号带本端前缀 | 当前 | `crates/rutis-bridge/src/channel/mod.rs:77-109`；`crates/rutis-bridge/src/session/rpc.rs:1493-1499` |
 | `SESS-5` | 重连是新会话，旧状态不延续 | 当前 | `docs/formal-trace.md` §3.0；`crates/rutis-bridge/tests/session/session_plugin.rs:182-270` |
 | `SESS-6` | 十种 `Frame` 变体，加解码前的 `chunk` 帧（§2.5） | 当前 | `crates/rutis-bridge/src/session/protocol.rs:149-230`；`crates/rutis-bridge/src/session/chunks.rs` |
-| `SESS-7` | `sync` 与可选字段的缺省省略 | 当前 | `crates/rutis-bridge/src/session/protocol.rs:157-221` |
+| `SESS-7` | `sync`、`settled` 与可选字段的缺省省略 | 当前 | `crates/rutis-bridge/src/session/protocol.rs:157-221` |
 | `SESS-8` | `path` 是调用链，条目是调用号 | 当前 | `crates/rutis-bridge/src/session/rpc.rs:2739-2742` |
 | `SESS-9` | `WireValue` 的标签集合 | 当前 | `crates/rutis-bridge/src/session/protocol.rs:26-85` |
 | `SESS-10` | `undefined` 作为整体保留，值内为 `null` | 当前 | `crates/rutis-bridge/src/session/rpc.rs:2356-2359,2567-2573` |
@@ -335,7 +377,7 @@
 | `SESS-12` | 只有端点格式、协议 5 | 当前 | `docs/migration-0.23.md`「一起升级」；`crates/rutis-bridge/src/session/rpc.rs:2456-2462` |
 | `SESS-13` | 两种格式（compat 2、endpoint 3） | 已取代 | `docs/migration-0.19.md`「一起升级」 |
 | `SESS-14` | `sync` 只发给声明 `sync-wait` 的对端 | 已取代 | 协议 4 无此能力；`crates/rutis-bridge/src/session/protocol.rs:174-176` |
-| `SESS-15` | 能力声明及其被读取的范围（含 `chunked`） | 当前 | `crates/rutis-bridge/src/session/rpc.rs:1154-1178,1590-1611`；`crates/rutis-bridge/src/session/plugin/greet.rs:31-36` |
+| `SESS-15` | 能力声明及其被读取的范围（含 `chunked`、`binary-v1`、`settled-invoke`、`events-batch`） | 当前 | `crates/rutis-bridge/src/session/rpc.rs:1154-1178,1590-1611`；`crates/rutis-bridge/src/session/plugin/greet.rs:31-36` |
 | `SESS-16` | `sync-wait`、`events-v2`、`objects` 能力 | 已取代 | 实现无此常量；§6.2 |
 | `SESS-17` | 未知能力名忽略；声明不被验证；能力不是权限 | 明确不保证 | §2.4 |
 | `SESS-18` | 帧按到达顺序一次一帧；调用可并发 | 当前 | `crates/rutis-bridge/src/session/rpc.rs:1557-1570,2792-2839`；`go/rutis/internal/peer/peer_test.go:55-58` |
@@ -400,7 +442,7 @@
 | `SESS-77` | 同一规则的错误文字逐字一致 | 明确不保证 | §12；Node、Go 与 Rust 的文字不同 |
 | `SESS-78` | `hello` 的 `implementation` 可缺省，接收方不要求它 | 当前 | `crates/rutis-bridge/src/session/protocol.rs:157-167`；`crates/rutis-bridge/src/session/rpc.rs:2450-2489` |
 | `SESS-79` | 协议 5 只与协议 5 通信；0.22 及更早被拒 | 当前 | `docs/migration-0.23.md`「一起升级」；`bridge/cross-version-meetings` |
-| `SESS-80` | 新增能力不升版本；新增帧只能在当前协议版本发布前加入，否则升版本 | 当前 | `crates/rutis-bridge/src/session/protocol.rs:154-156,210-226`；§13；`SESS-66` |
+| `SESS-80` | 新增能力不升版本；新增帧只能在当前协议版本发布前加入，否则升版本；`settled` 只发给声明了 `settled-invoke` 的对端 | 当前 | `crates/rutis-bridge/src/session/protocol.rs:154-156,210-226`；§13；`SESS-66` |
 | `SESS-81` | 相邻版本之外的跨版本相遇 | 明确不保证 | `bridge/cross-version-meetings` 只承诺相邻发布版本 |
 | `SESS-82` | 收到的值都在 64 层以内 | 明确不保证 | §10；`bridge/large-and-deep-values` |
 | `SESS-83` | `awaited` 区分发出即不管与之后等待；缺省按会等 | 当前 | §5.3；`crates/rutis-bridge/src/session/protocol.rs`；`crates/rutis-bridge/src/session/rpc/waits.rs`；`bridge/sync-wait-cycle-refused` |
@@ -409,6 +451,14 @@
 | `SESS-86` | 发送：每片至多 8 MiB 且装得下通道；片连续；超过 `max_transfer` 只让该调用失败 | 当前 | §2.5；`crates/rutis-bridge/src/session/chunks.rs` 的 `slice_size`；测试 `a_frame_over_the_limit_is_chunked_to_a_far_end_that_declared_it` |
 | `SESS-87` | 接收：按 `transfer` 与 `seq` 缓冲，至多一个未完成传输，`last` 后才派发；未完成随会话丢弃；违规结束会话 | 当前 | §2.5；`crates/rutis-bridge/src/session/chunks.rs` 的 `Reassembly`；`node/rutis-runtime/src/session.mjs` 的 `#receiveChunk` |
 | `SESS-88` | 重组上限为可配置的 `max_transfer`（默认 256 MiB）；积压记作一条消息；未声明 `chunked` 的两端行为不变 | 当前 | §10；`crates/rutis-bridge/tests/lang/value_roundtrip.rs::node_carries_frames_over_the_message_limit_whole` |
+| `SESS-89` | `binary-v1` 能力；今天只有 Rust 声明；双方声明并在读到问候后切换 | 当前 | §2.6；`crates/rutis-bridge/src/session/wire_bin/mod.rs` 的 `CAPABILITY`；`crates/rutis-bridge/src/session/rpc.rs` 的 `Endpoint::rust`、`greet` |
+| `SESS-90` | 二进制帧：魔数、`op` 字节、varint/zigzag/定点浮点、标志、带标签值、原始 `bytes`、二进制 `chunk` | 当前 | §2.6；`crates/rutis-bridge/src/session/wire_bin/encode.rs`、`decode.rs` |
+| `SESS-91` | 未声明 `binary-v1` 的对端只收 JSON；切换在问候后；畸形二进制帧结束会话；JSON 路径不变 | 当前 | §2.6；`crates/rutis-bridge/src/session/wire_bin/decode.rs` 的 `Reader`；`crates/rutis-bridge/src/session/wire_json/mod.rs` 的 `parse_incoming` |
+| `SESS-92` | `settled-invoke`：`settled: true` 在本调用上结算 promise；`invoke_settled` | 当前 | §5.4；`crates/rutis-bridge/src/session/rpc.rs` 的 `invoke_settled`、`settle_inline`；`python/rutis/rutis/peer.py` 的 `_ALLOWED_SETTLED` |
+| `SESS-93` | 未声明 `settled-invoke` 的对端从不收到 `settled`；回退为引用加 `await` | 当前 | §5.4；`crates/rutis-bridge/src/session/rpc.rs` 的 `send_with`；`node/rutis-runtime/src/session.mjs` 的 `#request` |
+| `SESS-94` | `events-batch` 的 `events.call_batch` 方法与记录参数 | 当前 | §3.1；`crates/rutis-bridge/src/events/hub.rs` 的 `request_batch`；`crates/rutis-bridge/src/events/link.rs` 的 `call_batch` |
+| `SESS-95` | 连续、同会话同来源、至少两个监听器合成一次往返；`bail`/`serial` 首个结果，`parallel` 按注册顺序聚合失败 | 当前 | §3.1；`crates/rutis/src/bus/run.rs` 的 `run_bail`/`run_serial`/`run_parallel`；`crates/rutis-bridge/src/events/errors.rs` 的 `unpack_parallel_batch` |
+| `SESS-96` | 未声明 `events-batch` 的对端只收逐个 `events.call`；参数不能编码时退回逐个调用 | 当前 | §3.1；`crates/rutis-bridge/src/events/hub.rs` 的 `batch_key`、`call_batch`/`call_batch_sync` |
 
 ## 12. 开发者看到什么
 
@@ -434,7 +484,7 @@
 
 ### 宿主作者与部署者
 
-**成功：** 现有 `rutis-host` 命令、状态行、退出码、关闭码和重试策略不变。WebSocket 子协议是 `rutis.5`；传输关闭码仍是 `1000`（正常）、`4002`（被顶替）、`4003`（被拒绝）、`1009`（消息超限，WebSocket）。
+**成功：** 现有 `rutis-host` 命令、状态行、退出码、关闭码和重试策略不变。WebSocket 子协议是 `rutis.5`；传输关闭码仍是 `1000`（正常）、`4002`（被顶替）、`4003`（被拒绝）、`1009`（消息超限，WebSocket）。两个 Rust 会话在握手后自动改用 `binary-v1` 二进制线格式（§2.6），没有新的状态行、配置项或退出码；与其他实现的会话仍用 JSON。
 
 **失败（逐字或类别）：**
 
@@ -452,13 +502,13 @@
 
 **失败：** 畸形帧用例逐条打印是哪一条消息；规则类别见 §8。错误文字可以与其他实现不同（`SESS-77`），但必须仍以传输错误结束会话，或只让所属调用失败，范围与 §8 一致。
 
-**需要学习的概念：** 帧、`op`、调用号、`path`、引用授予/释放、调用级失败、会话级失败、能力声明、`chunk` 帧与 `chunked` 能力。它们只用于实现与验证，不进入用户 API。
+**需要学习的概念：** 帧、`op`、调用号、`path`、引用授予/释放、调用级失败、会话级失败、能力声明、`chunk` 帧与 `chunked` 能力、`binary-v1` 的帧与值标签、`settled` 字段与 `events.call_batch`。它们只用于实现与验证，不进入用户 API。
 
 ## 13. 兼容性与迁移
 
 `SESS-79` **当前。** 协议 5 只与协议 5 通信。0.22 及更早的宿主、运行时、节点和 SDK 在握手时被拒；迁移是把所有端一起升级到 0.23 或更高。`docs/migration-0.23.md`「一起升级」；`docs/guarantees.md` 的 `bridge/cross-version-meetings`
 
-`SESS-80` **当前。** 新增能力不需要提升协议版本：发送方按 `value-<tag>` 判断，对端不声明就不发。由于旧实现会失败带未知字段的调用（`SESS-66`）、拒绝未知 `op`，新增**帧**或**改变已有字段含义**只能在发布前加入当前协议版本，或提升版本，并同时更新本文、`Frame`/`WireValue`、畸形帧矩阵和各实现。`chunk` 帧（`SESS-84`）与 `awaited`（`SESS-83`）都是在协议 5 发布前加入的，因此不升版本；实现必须先能收发它，再声明 `chunked`。新增能力不必提升版本，只按声明使用（§2.4）；没有“必需能力”可协商（`SESS-25`）。
+`SESS-80` **当前。** 新增能力不需要提升协议版本：发送方按 `value-<tag>` 判断，对端不声明就不发。由于旧实现会失败带未知字段的调用（`SESS-66`）、拒绝未知 `op`，新增**帧**或**改变已有字段含义**只能在发布前加入当前协议版本，或提升版本，并同时更新本文、`Frame`/`WireValue`、畸形帧矩阵和各实现。`chunk` 帧（`SESS-84`）与 `awaited`（`SESS-83`）都是在协议 5 发布前加入的，因此不升版本；实现必须先能收发它，再声明 `chunked`。新增能力不必提升版本，只按声明使用（§2.4）；没有“必需能力”可协商（`SESS-25`）。`settled`（`SESS-92`）是既有 `invoke`/`call` 帧上的新可选字段：它只发给声明了 `settled-invoke` 的对端，旧对端从不收到，因此不需要升版本；能力在这里决定的是“发不发”，不是让旧实现接受不认识的字段（`SESS-69` 不变）。
 
 `SESS-81` **明确不保证。** 相邻版本之外的跨版本相遇；新旧实现混用；不带版本号的新字段。0.23 的协议 5 在发布前加入了 `awaited`（`SESS-83`）和 `chunk` 帧（`SESS-84`）：见过更早协议 5 预发布构建的对端会按 `SESS-66` 失败带 `awaited` 的调用；更早的构建不声明 `chunked`，所以不会被分片，也不会收到它不认识的 `chunk` 帧。必须一起升级到含它们的 0.23 构建。`docs/guarantees.md` 的 `bridge/cross-version-meetings` 只承诺相邻、其间没有不兼容变更的两个发布版本。
 
@@ -514,6 +564,13 @@
 - 不采用：升协议版本（0.22 与 0.23 本就不能混跑）；只提高承载上限（改不了其他实现的默认值）；把分片放进 `args`（要改 `WireValue` 与七种实现的值编解码）；并发传输（接收端排序与内存峰值都翻倍）；无重组上限（不守协议的对端可以让本进程分配任意内存）。
 - 七种实现（Rust、Node、Bun、Python、Go、Swift、Kotlin）都声明 `chunked`；更早的构建不声明，与它们的会话行为与 0.22 相同。
 - 验证：`crates/rutis-bridge` 的 `a_chunked_call_is_dispatched_once_after_its_last_chunk`、`an_incomplete_transfer_is_never_dispatched`、`a_chunk_out_of_order_ends_the_session`、`a_second_transfer_before_the_first_ends_ends_the_session`、`a_chunk_before_the_handshake_ends_the_session`、`a_chunk_from_a_far_end_without_the_capability_ends_the_session`、`a_chunk_with_invalid_base64_ends_the_session`、`a_frame_over_the_limit_is_chunked_to_a_far_end_that_declared_it`；真实 Rust↔Node：`crates/rutis-bridge/tests/lang/value_roundtrip.rs::node_carries_frames_over_the_message_limit_whole`；各实现自己的测试：Node `node/rutis-runtime/test/chunked.test.mjs`、Bun `bun/rutis-bun/test/chunked.test.ts`、Python `python/rutis/tests/test_chunked.py` 与 `python/rutis/tests/test_chunked_cross_language.py`、Go `go/rutis/internal/peer/chunked_test.go` 与 `go/rutis/internal/peer/chunked_cross_test.go`、Swift `swift/rutis/Tests/SelfTest/ChunkedTests.swift` 与 `swift/rutis/Tests/SelfTest/ChunkedInteropTests.swift`、Kotlin `kotlin/rutis/rutis/src/jvmTest/kotlin/arcships/rutis/ChunkedTest.kt`。
+
+### G9 二进制线格式、一次往返结算与事件批量：已定（2026-12-11，#1506）
+
+- 决定：加入三个协商能力，都不升协议版本（新增能力不升版本，`SESS-80`）：`binary-v1`（`SESS-89`–`SESS-91`，§2.6）、`settled-invoke`（`SESS-92`、`SESS-93`，§5.4）与 `events-batch`（`SESS-94`–`SESS-96`，§3.1）。`binary-v1` 只由 Rust（`rutis-bridge`）声明，今天只用于两个 Rust 会话之间；Node、Bun、Python 声明 `settled-invoke` 与 `events-batch`，Go、Swift、Kotlin 三者都不声明。
+- 原因：`binary-v1` 省掉 JSON 文本转义、中间的 `WireValue` DOM、`bytes` 的 Base64 与分片的二重 Base64（`crates/rutis-bridge/src/session/wire_bin/mod.rs` 的模块注释）；`settled-invoke` 让 `events.call`、`events.call_batch` 与服务公告省掉一次 `await` 往返；`events-batch` 把同一会话、同一来源的一段连续远端监听器合成一次往返。
+- 回退：对端不声明时行为与加入前相同——继续写 JSON 文本帧、回复仍给引用由调用方 `await`、每个监听器各自 `events.call`。`settled` 是既有 `invoke`/`call` 帧上的新字段，只发给声明了 `settled-invoke` 的对端，旧对端不会收到（`SESS-69`、`SESS-93`）。
+- 验证：`crates/rutis-bridge/src/session/wire_json/tests.rs::settled_is_read_only_when_the_capability_is_known`；`crates/rutis-bridge/tests/lang/event_hub.rs::bail_is_synchronous_everywhere`、`::parallel_failures_are_aggregated_in_registration_order`；Rust↔Rust 的往返测试 `crates/rutis-bridge/tests/lang/value_roundtrip.rs::rust_values_round_trip`、`::rust_tagged_values_round_trip` 两端都是 Rust，走 `binary-v1`。
 
 ## 相关文件
 

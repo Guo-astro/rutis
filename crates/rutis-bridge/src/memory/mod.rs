@@ -100,6 +100,34 @@ impl Sender for MemorySender {
             state = self.0.wait(state);
         }
     }
+
+    fn send_batch(&mut self, messages: &[&[u8]]) -> Result<(), ChannelError> {
+        let mut idx = 0usize;
+        while idx < messages.len() {
+            let mut state = self.0.state.lock().unwrap();
+            loop {
+                if let Some(why) = &state.closed {
+                    return Err(ended(why));
+                }
+                let room = CAPACITY.saturating_sub(state.queue.len());
+                if room > 0 {
+                    let take = room.min(messages.len() - idx);
+                    for message in &messages[idx..idx + take] {
+                        state.queue.push_back(message.to_vec());
+                    }
+                    idx += take;
+                    self.0.changed.notify_all();
+                    break;
+                }
+                state = self.0.wait(state);
+            }
+        }
+        Ok(())
+    }
+
+    fn supports_binary_framing(&self) -> bool {
+        true
+    }
 }
 impl Drop for MemorySender {
     fn drop(&mut self) {
@@ -148,6 +176,10 @@ impl Receiver for MemoryReceiver {
             }
             state = self.incoming.wait(state);
         }
+    }
+
+    fn supports_binary_framing(&self) -> bool {
+        true
     }
 }
 impl Drop for MemoryReceiver {

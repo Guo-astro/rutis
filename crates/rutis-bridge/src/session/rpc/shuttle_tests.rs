@@ -95,7 +95,9 @@ fn frames(conn: &Connection) -> Vec<Frame> {
             .drain(..)
             .map(|outgoing| match outgoing {
                 Outgoing::Frame(bytes) => bytes,
-                Outgoing::Chunked { .. } => {
+                Outgoing::Chunked { .. }
+                | Outgoing::BinaryChunked { .. }
+                | Outgoing::EnableBinaryFraming => {
                     unreachable!("the shuttle models send no frame over the channel's limit")
                 }
             })
@@ -534,6 +536,7 @@ fn an_incoming_call_is_claimed_once() {
             args: WireValue::Undefined,
             sync: false,
             awaited: true,
+            settled: false,
         };
         let (sender, receiver) = mpsc::channel();
         let step = Arc::new(Barrier::new(3));
@@ -637,6 +640,7 @@ fn a_wait_for_the_operations_comes_after_them() {
             args: WireValue::Data(json!(sequence)),
             sync: false,
             awaited: true,
+            settled: false,
         };
         for sequence in 1..=3u64 {
             server
@@ -703,6 +707,7 @@ fn event_operations_take_their_turn_once() {
                             args: WireValue::Data(json!(sequence)),
                             sync: false,
                             awaited: true,
+                            settled: false,
                         })
                         .expect("the reader takes the event operation");
                 }

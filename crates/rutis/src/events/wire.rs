@@ -11,7 +11,9 @@ use std::any::{Any, TypeId};
 use std::marker::PhantomData;
 use std::mem::{align_of, size_of, ManuallyDrop, MaybeUninit};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+use super::no_result_probe::NoResultProbe;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -26,6 +28,7 @@ struct CodecInner {
     from_json: fn(Json) -> Result<Box<dyn Any + Send>, Error>,
     to_args: fn(&dyn Any) -> Result<Vec<Json>, Error>,
     from_args: fn(Vec<Json>) -> Result<Box<dyn Any + Send>, Error>,
+    is_no_result: fn(&dyn Any) -> bool,
 }
 
 struct CodecOf<T>(PhantomData<T>);
@@ -62,6 +65,11 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> CodecOf<T> {
             serde_json::from_value::<T>(json)
                 .map(|value| Box::new(value) as Box<dyn Any + Send>)
                 .map_err(json_error::<T>)
+        },
+        is_no_result: |value| {
+            value
+                .downcast_ref::<T>()
+                .is_some_and(|v| v.serialize(NoResultProbe).unwrap_or(false))
         },
     };
 }
@@ -144,10 +152,24 @@ impl Codec {
 }
 
 /// An event of a dispatch, owned and shared by its calls.
-#[derive(Clone)]
 pub struct Payload {
     value: Arc<dyn Any + Send + Sync>,
     codec: Codec,
+    cache: OnceLock<(TypeId, Arc<dyn Any + Send + Sync>)>,
+}
+
+impl Clone for Payload {
+    fn clone(&self) -> Self {
+        let cache = OnceLock::new();
+        if let Some(entry) = self.cache.get() {
+            let _ = cache.set(entry.clone());
+        }
+        Self {
+            value: Arc::clone(&self.value),
+            codec: self.codec,
+            cache,
+        }
+    }
 }
 
 impl std::fmt::Debug for Payload {
@@ -165,6 +187,7 @@ impl Payload {
         Self {
             value: event,
             codec: Codec::of::<E>(),
+            cache: OnceLock::new(),
         }
     }
 
@@ -177,6 +200,7 @@ impl Payload {
         Ok(Self {
             value: Arc::from(value),
             codec,
+            cache: OnceLock::new(),
         })
     }
 
@@ -185,6 +209,7 @@ impl Payload {
             value: &*self.value,
             codec: self.codec,
             shared: Some(&self.value),
+            cache: Some(&self.cache),
         }
     }
 
@@ -218,6 +243,8 @@ pub struct PayloadRef<'a> {
     /// The payload's `Arc`, when it has one: a listener of the payload's
     /// own type gets it without a copy.
     shared: Option<&'a Arc<dyn Any + Send + Sync>>,
+    /// First transcoded typed representation for this dispatch payload.
+    cache: Option<&'a OnceLock<(TypeId, Arc<dyn Any + Send + Sync>)>>,
 }
 
 impl<'a> PayloadRef<'a> {
@@ -225,6 +252,27 @@ impl<'a> PayloadRef<'a> {
     /// held in an `Arc`.
     pub(crate) fn shared<E: crate::Event>(&self) -> Option<Arc<E>> {
         self.shared.and_then(|arc| arc.clone().downcast::<E>().ok())
+    }
+
+    /// Return the cached transcoded `Arc<E>` if present, otherwise decode once
+    /// and populate the dispatch-scoped cache.
+    pub(crate) fn cached_or_decode<E: crate::Event>(
+        &self,
+        decode: impl FnOnce() -> Result<Box<E>, Error>,
+    ) -> Result<Arc<E>, Error> {
+        if let Some(slot) = self.cache {
+            if let Some((tid, val)) = slot.get() {
+                if *tid == TypeId::of::<E>() {
+                    if let Ok(typed) = val.clone().downcast::<E>() {
+                        return Ok(typed);
+                    }
+                }
+            }
+            let decoded: Arc<E> = Arc::from(decode()?);
+            let _ = slot.set((TypeId::of::<E>(), decoded.clone()));
+            return Ok(decoded);
+        }
+        decode().map(Arc::from)
     }
 
     pub fn downcast<E: 'static>(&self) -> Option<&'a E> {
@@ -457,8 +505,7 @@ impl Value {
             return matches!(json, Json::Null | Json::Bool(false));
         }
         // A value that does not serialize (a reference, say) is a result.
-        self.to_json()
-            .is_ok_and(|json| matches!(json, Json::Null | Json::Bool(false)))
+        (self.codec.0.is_no_result)(self.as_any())
     }
 }
 

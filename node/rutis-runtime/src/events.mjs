@@ -428,4 +428,62 @@ export class Bus {
       default: throw named('BindingError', `unknown dispatch mode ${mode}`)
     }
   }
+
+  // Run a contiguous batch of listeners of this process for one dispatch
+  // (`events-batch`): stays synchronous when listeners return plain values.
+  callBatch({ listeners, dispatch, own, name, mode, args } = {}) {
+    if (!Array.isArray(listeners)) throw named('BindingError', 'events.call_batch needs listeners')
+    if (mode === 'bail') {
+      for (const listener of listeners) {
+        const result = this.call({ listener, dispatch, own, name, mode, args })
+        if (isResult(result)) return result
+      }
+      return undefined
+    }
+    if (mode === 'serial') {
+      for (let i = 0; i < listeners.length; i++) {
+        const result = this.call({ listener: listeners[i], dispatch, own, name, mode, args })
+        if (isThenable(result)) {
+          return (async () => {
+            const first = await result
+            if (isResult(first)) return first
+            for (let j = i + 1; j < listeners.length; j++) {
+              const next = await this.call({ listener: listeners[j], dispatch, own, name, mode, args })
+              if (isResult(next)) return next
+            }
+            return undefined
+          })()
+        }
+        if (isResult(result)) return result
+      }
+      return undefined
+    }
+    if (mode === 'parallel') {
+      const pending = []
+      const errors = []
+      for (let i = 0; i < listeners.length; i++) {
+        let result
+        try { result = this.call({ listener: listeners[i], dispatch, own, name, mode, args }) } catch (error) {
+          errors.push([i, error])
+          continue
+        }
+        if (isThenable(result)) pending.push([i, Promise.resolve(result)])
+      }
+      if (!pending.length) {
+        if (!errors.length) return undefined
+        if (errors.length === 1) throw errors[0][1]
+        throw new AggregateError(errors.sort((a, b) => a[0] - b[0]).map(([, err]) => err), `parallel dispatch of ${name} failed`)
+      }
+      return (async () => {
+        const settled = await Promise.allSettled(pending.map(([, p]) => p))
+        for (let k = 0; k < settled.length; k++) {
+          if (settled[k].status === 'rejected') errors.push([pending[k][0], settled[k].reason])
+        }
+        if (!errors.length) return undefined
+        if (errors.length === 1) throw errors[0][1]
+        throw new AggregateError(errors.sort((a, b) => a[0] - b[0]).map(([, err]) => err), `parallel dispatch of ${name} failed`)
+      })()
+    }
+    throw named('BindingError', `unknown dispatch mode ${mode}`)
+  }
 }

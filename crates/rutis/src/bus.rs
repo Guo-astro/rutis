@@ -1604,6 +1604,160 @@ impl EventBus {
         drop(flight);
         out
     }
+
+    fn live_entries(&self, ids: &[u64], name: &str) -> Result<Vec<Arc<Entry>>, Error> {
+        let state = self.core.state.lock().unwrap();
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let entry = state.table.get(id).filter(|e| {
+                let named = match e.prefix {
+                    true => name.starts_with(&*e.name),
+                    false => *e.name == *name,
+                };
+                named && e.live()
+            });
+            match entry {
+                Some(entry) => out.push(entry),
+                None => {
+                    return Err(Error::from(ErrorKind::ListenerWithdrawn {
+                        id,
+                        name: name.to_owned(),
+                    }));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Invoke a contiguous batch of entries synchronously (`bail`), sharing one
+    /// table lookup, one `DispatchFlight`, and one payload transcode cache.
+    pub fn invoke_entries_sync(
+        &self,
+        ctx: &Ctx,
+        ids: &[u64],
+        call: EntryCall,
+    ) -> Result<Option<Value>, Error> {
+        if call.mode != Mode::Bail {
+            return Err(Error::from(ErrorKind::Validation {
+                issues: vec![format!("{} is asynchronous: use invoke_entries", call.mode)],
+            }));
+        }
+        let entries = self.live_entries(ids, &call.name)?;
+        let name = EventName::Dynamic(Arc::from(call.name.as_str()));
+        let inv = Inv {
+            bus: self,
+            emitter: ctx,
+            name: &name,
+            mode: call.mode,
+            event: call.payload.as_ref(),
+            dispatch: call.dispatch,
+            origin: call.origin,
+        };
+        #[cfg(feature = "observability")]
+        let observed = ctx.shared().metrics().is_some();
+        #[cfg(not(feature = "observability"))]
+        let observed = false;
+        let mut flight = DispatchFlight::new(call.dispatch, entries.len());
+        for entry in &entries {
+            if !self.start(entry, &mut flight) {
+                continue;
+            }
+            let out = if observed {
+                run::call_sync::<true>(entry, &inv, None)?
+            } else {
+                run::call_sync::<false>(entry, &inv, None)?
+            };
+            if let Some(value) = out {
+                if !value.is_no_result() {
+                    return Ok(Some(value));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Invoke a contiguous batch of entries serially (`serial`), sharing one
+    /// table lookup, one `DispatchFlight`, and one payload transcode cache.
+    pub fn invoke_entries_serial<'a>(
+        &self,
+        ctx: &'a Ctx,
+        ids: Vec<u64>,
+        call: EntryCall,
+    ) -> BoxFuture<'a, Result<Option<Value>, Error>> {
+        let bus = self.clone();
+        Box::pin(async move {
+            let entries = bus.live_entries(&ids, &call.name)?;
+            let name = EventName::Dynamic(Arc::from(call.name.as_str()));
+            let inv = Inv {
+                bus: &bus,
+                emitter: ctx,
+                name: &name,
+                mode: call.mode,
+                event: call.payload.as_ref(),
+                dispatch: call.dispatch,
+                origin: call.origin,
+            };
+            #[cfg(feature = "observability")]
+            let observed = ctx.shared().metrics().is_some();
+            #[cfg(not(feature = "observability"))]
+            let observed = false;
+            let mut flight = DispatchFlight::new(call.dispatch, entries.len());
+            let slot = inline_future::InlineSlot::new();
+            tokio::pin!(slot);
+            for entry in &entries {
+                if !bus.start(entry, &mut flight) {
+                    continue;
+                }
+                let out = if observed {
+                    run::call_async_in_slot::<true>(entry, &inv, None, slot.as_mut()).await?
+                } else {
+                    run::call_async_in_slot::<false>(entry, &inv, None, slot.as_mut()).await?
+                };
+                if let Some(value) = out {
+                    if !value.is_no_result() {
+                        return Ok(Some(value));
+                    }
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// Invoke a contiguous batch of entries in parallel (`parallel`), polling
+    /// each once inline before spawning only genuinely pending async listeners.
+    pub fn invoke_entries_parallel<'a>(
+        &self,
+        ctx: &'a Ctx,
+        ids: Vec<u64>,
+        call: EntryCall,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        let bus = self.clone();
+        Box::pin(async move {
+            let entries = bus.live_entries(&ids, &call.name)?;
+            let name = EventName::Dynamic(Arc::from(call.name.as_str()));
+            let inv = Inv {
+                bus: &bus,
+                emitter: ctx,
+                name: &name,
+                mode: call.mode,
+                event: call.payload.as_ref(),
+                dispatch: call.dispatch,
+                origin: call.origin,
+            };
+            #[cfg(feature = "observability")]
+            let observed = ctx.shared().metrics().is_some();
+            #[cfg(not(feature = "observability"))]
+            let observed = false;
+            let handle = tokio::runtime::Handle::current();
+            if observed {
+                run_parallel::<true>(&inv, &call.payload, FastEntries::Owned(entries), &handle)
+                    .await
+            } else {
+                run_parallel::<false>(&inv, &call.payload, FastEntries::Owned(entries), &handle)
+                    .await
+            }
+        })
+    }
 }
 
 /// Take `entry` out of the table now, on the calling thread, and tell its
@@ -1720,6 +1874,8 @@ mod catalog_sync_tests {
     }
 }
 
+#[cfg(test)]
+mod batch_tests;
 #[cfg(test)]
 mod emit_queue_tests;
 #[cfg(test)]

@@ -183,6 +183,10 @@ pub(crate) enum Frame {
         /// call is no wait edge; SESS-83). Only `false` is written.
         #[serde(default = "waited", skip_serializing_if = "is_waited")]
         awaited: bool,
+        /// The caller wants the callee to settle any returned future directly
+        /// on this call id (capability `settled-invoke`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settled: bool,
     },
     /// Call a function reference, or a method of an object reference.
     Call {
@@ -197,6 +201,9 @@ pub(crate) enum Frame {
         /// See `Invoke`: absent means the result is waited for.
         #[serde(default = "waited", skip_serializing_if = "is_waited")]
         awaited: bool,
+        /// See `Invoke`: settle any returned future directly on this call id.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settled: bool,
     },
     /// Read a property of an object reference (a live read).
     Get {
@@ -530,6 +537,7 @@ mod tests {
                         args: args.0,
                         sync,
                         awaited,
+                        settled: false,
                     })
                 }),
             (
@@ -550,6 +558,7 @@ mod tests {
                         args: args.0,
                         sync,
                         awaited,
+                        settled: false,
                     })
                 }),
             (
@@ -760,6 +769,7 @@ mod tests {
             args: WireValue::Undefined,
             sync: false,
             awaited,
+            settled: false,
         };
         let written = serde_json::to_string(&invoke(false)).unwrap();
         assert!(written.contains("\"awaited\":false"), "{written}");

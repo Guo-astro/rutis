@@ -12,6 +12,7 @@
 //! deserialize from that too.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use serde::de::DeserializeOwned;
 use serde::{de, ser, Deserialize, Deserializer, Serialize, Serializer};
@@ -75,15 +76,66 @@ enum Tagged {
 
 thread_local! {
     /// The marker keys of the encode or decode in progress on this thread.
-    static KEYS: RefCell<Option<Keys>> = const { RefCell::new(None) };
+    static KEYS: RefCell<Option<Rc<Keys>>> = const { RefCell::new(None) };
     static DECODING: RefCell<Vec<Reference>> = const { RefCell::new(Vec::new()) };
     static ENCODING: RefCell<Option<Vec<Reference>>> = const { RefCell::new(None) };
     static DECODING_TAGGED: RefCell<Vec<Tagged>> = const { RefCell::new(Vec::new()) };
     static ENCODING_TAGGED: RefCell<Option<Vec<Tagged>>> = const { RefCell::new(None) };
 }
 
-fn current_keys() -> Option<Keys> {
+fn current_keys() -> Option<Rc<Keys>> {
     KEYS.with(|keys| keys.borrow().clone())
+}
+
+/// Marker keys for an active encode, minted lazily on the first reference,
+/// tagged value, or non-data dynamic value so pure-data encodes allocate no
+/// marker strings and perform no atomic nonce increments.
+fn encode_keys() -> Option<Rc<Keys>> {
+    let active =
+        ENCODING.with(|e| e.borrow().is_some()) || ENCODING_TAGGED.with(|e| e.borrow().is_some());
+    if !active {
+        return None;
+    }
+    KEYS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(keys) = slot.as_ref() {
+            return Some(Rc::clone(keys));
+        }
+        let keys = Rc::new(Keys::new(
+            NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        *slot = Some(Rc::clone(&keys));
+        Some(keys)
+    })
+}
+
+/// True when `value` carries only JSON data (and `Undefined`), with no
+/// references, tagged values, or signals anywhere in its `Value` envelope.
+#[inline]
+fn is_pure_data(value: &Value) -> bool {
+    match value {
+        Value::Data(_) | Value::Undefined => true,
+        Value::List(values) => values.iter().all(is_pure_data),
+        Value::Record(fields) => fields.values().all(is_pure_data),
+        _ => false,
+    }
+}
+
+/// Convert a `Value` known to satisfy [`is_pure_data`] into `Json` without
+/// scanning keys or allocating marker tables.
+fn into_pure_json(value: Value) -> Json {
+    match value {
+        Value::Data(json) => json,
+        Value::Undefined => Json::Null,
+        Value::List(values) => Json::Array(values.into_iter().map(into_pure_json).collect()),
+        Value::Record(fields) => Json::Object(
+            fields
+                .into_iter()
+                .map(|(k, v)| (k, into_pure_json(v)))
+                .collect(),
+        ),
+        _ => unreachable!("is_pure_data checked"),
+    }
 }
 
 /// The index a single-field `{<key>: n}` object stands for, if `json` is
@@ -120,7 +172,7 @@ fn serialize_tagged<S: Serializer>(
     tagged: impl FnOnce() -> Result<Tagged, String>,
     plain: impl FnOnce(S) -> Result<S::Ok, S::Error>,
 ) -> Result<S::Ok, S::Error> {
-    let keys = match current_keys() {
+    let keys = match encode_keys() {
         Some(keys) if ENCODING_TAGGED.with(|current| current.borrow().is_some()) => keys,
         _ => return plain(serializer),
     };
@@ -823,15 +875,24 @@ fn mark<S: Serializer>(reference: &Reference, serializer: S) -> Result<S::Ok, S:
             references.len() - 1
         })
     });
-    let (index, keys) = index.zip(current_keys()).ok_or_else(|| {
+    let (index, keys) = index.zip(encode_keys()).ok_or_else(|| {
         ser::Error::custom("a reference can only be serialized as a call argument")
     })?;
     keys.reference_marker(index).serialize(serializer)
 }
 
-/// Run `operation` with `keys` as this thread's marker keys.
-fn with_keys<R>(keys: &Keys, operation: impl FnOnce() -> R) -> R {
-    let previous = KEYS.with(|current| current.replace(Some(keys.clone())));
+/// Run `operation` with `keys` as this thread's marker keys, returning any
+/// keys lazily minted while running `operation`.
+fn with_keys<R>(keys: Option<Rc<Keys>>, operation: impl FnOnce() -> R) -> (R, Option<Rc<Keys>>) {
+    let previous = KEYS.with(|current| current.replace(keys));
+    let result = operation();
+    let used = KEYS.with(|current| current.replace(previous));
+    (result, used)
+}
+
+/// Run `operation` with no active marker keys (pure-data decode fast path).
+fn with_no_keys<R>(operation: impl FnOnce() -> R) -> R {
+    let previous = KEYS.with(|current| current.replace(None));
     let result = operation();
     KEYS.with(|current| current.replace(previous));
     result
@@ -850,22 +911,28 @@ fn with_keys<R>(keys: &Keys, operation: impl FnOnce() -> R) -> R {
 /// Tagged values likewise decode into their types ([`Instant`], [`Bytes`],
 /// [`ValueMap`], ...); one that would land in dynamic JSON fails the decode.
 pub fn decode_value<T: de::DeserializeOwned + Serialize>(value: Value) -> Result<T, Error> {
+    if is_pure_data(&value) {
+        let json = into_pure_json(value);
+        return with_no_keys(|| serde_json::from_value(json))
+            .map_err(|error| Error::value(error.to_string()));
+    }
     // Marker keys no object in the data uses: the data is never read as a
     // marker.
     let mut taken = std::collections::HashSet::new();
     value_keys(&value, &mut taken);
-    let keys = Keys::avoiding(&taken);
+    let keys = Rc::new(Keys::avoiding(&taken));
     let mut references = Vec::new();
     let mut tagged = Vec::new();
     let json = marked(value, &keys, &mut references, &mut tagged);
     if references.is_empty() && tagged.is_empty() {
-        return with_keys(&keys, || serde_json::from_value(json))
+        return with_keys(Some(Rc::clone(&keys)), || serde_json::from_value(json))
+            .0
             .map_err(|error| Error::value(error.to_string()));
     }
     let count = tagged.len();
     let previous = DECODING.with(|current| current.replace(references.clone()));
     let previous_tagged = DECODING_TAGGED.with(|current| current.replace(tagged));
-    let result = with_keys(&keys, || serde_json::from_value::<T>(json));
+    let result = with_keys(Some(Rc::clone(&keys)), || serde_json::from_value::<T>(json)).0;
     DECODING.with(|current| current.replace(previous));
     DECODING_TAGGED.with(|current| current.replace(previous_tagged));
     let value = result.map_err(|error| Error::Value {
@@ -909,9 +976,13 @@ pub(crate) fn decode_data_with(
     value: Value,
     consume: impl FnOnce(Json) -> Result<(), String>,
 ) -> Result<(), Error> {
+    if is_pure_data(&value) {
+        let json = into_pure_json(value);
+        return with_no_keys(|| consume(json)).map_err(Error::value);
+    }
     let mut taken = std::collections::HashSet::new();
     value_keys(&value, &mut taken);
-    let keys = Keys::avoiding(&taken);
+    let keys = Rc::new(Keys::avoiding(&taken));
     let mut references = Vec::new();
     let mut tagged = Vec::new();
     let json = marked(value, &keys, &mut references, &mut tagged);
@@ -921,7 +992,7 @@ pub(crate) fn decode_data_with(
         ));
     }
     let previous = DECODING_TAGGED.with(|current| current.replace(tagged));
-    let result = with_keys(&keys, || consume(json));
+    let result = with_keys(Some(Rc::clone(&keys)), || consume(json)).0;
     DECODING_TAGGED.with(|current| current.replace(previous));
     result.map_err(Error::value)
 }
@@ -930,29 +1001,33 @@ pub(crate) fn decode_data_with(
 /// its `ObjectRef`s and `RemoteFunction`s, and its tagged values.
 fn encoding<T: Serialize + ?Sized>(
     value: &T,
-    keys: &Keys,
-) -> (serde_json::Result<Json>, Vec<Reference>, Vec<Tagged>) {
+    keys: Option<Rc<Keys>>,
+) -> (
+    serde_json::Result<Json>,
+    Vec<Reference>,
+    Vec<Tagged>,
+    Option<Rc<Keys>>,
+) {
     let previous = ENCODING.with(|current| current.replace(Some(Vec::new())));
     let previous_tagged = ENCODING_TAGGED.with(|current| current.replace(Some(Vec::new())));
     // A refusal part way left the count and the reason for the next value.
     DEPTH.with(|depth| depth.set(0));
     WHY.with(|why| why.set(None));
-    let json = with_keys(keys, || value.serialize(Exact));
+    let (json, used_keys) = with_keys(keys, || value.serialize(Exact));
     let references = ENCODING
         .with(|current| current.replace(previous))
         .unwrap_or_default();
     let tagged = ENCODING_TAGGED
         .with(|current| current.replace(previous_tagged))
         .unwrap_or_default();
-    (json, references, tagged)
+    (json, references, tagged, used_keys)
 }
 
 /// The references a decoded value holds in its `ObjectRef`s and
 /// `RemoteFunction`s, and how many tagged values it holds in their types.
 fn held<T: Serialize>(value: &T) -> Result<(Vec<Reference>, usize), Error> {
-    // Only what is recorded counts here, so any keys do.
-    let keys = Keys::new(NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-    let (result, references, tagged) = encoding(value, &keys);
+    // Only what is recorded counts here, so lazy keys do.
+    let (result, references, tagged, _) = encoding(value, None);
     result.map_err(|error| Error::Value {
         message: error.to_string(),
         reason: take_reason(),
@@ -1085,12 +1160,12 @@ fn key_uses(json: &Json, tagged: &[Tagged], keys: &Keys) -> (usize, usize) {
 /// and tagged values ([`Instant`], [`Bytes`], [`ValueMap`], ...) cross
 /// under their tags.
 pub fn arg<T: Serialize + ?Sized>(value: &T) -> Result<Value, Error> {
-    let mut keys = Keys::new(NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let mut explicit_keys: Option<Rc<Keys>> = None;
     // The data is only known once serialized: if any of it uses a marker
     // key, which only the markers recorded may, encode again with keys it
     // does not use. Serialized again, the same data uses the same keys.
     for _ in 0..3 {
-        let (json, references, tagged) = encoding(value, &keys);
+        let (json, references, tagged, used_keys) = encoding(value, explicit_keys.take());
         let json = json.map_err(|error| Error::Value {
             message: error.to_string(),
             reason: take_reason(),
@@ -1098,6 +1173,7 @@ pub fn arg<T: Serialize + ?Sized>(value: &T) -> Result<Value, Error> {
         if references.is_empty() && tagged.is_empty() {
             return Ok(Value::Data(json));
         }
+        let keys = used_keys.expect("encode_keys minted when recording markers");
         if key_uses(&json, &tagged, &keys) == (references.len(), tagged.len()) {
             return Ok(unmarked(json, &keys, &references, &tagged));
         }
@@ -1115,7 +1191,7 @@ pub fn arg<T: Serialize + ?Sized>(value: &T) -> Result<Value, Error> {
                     .for_each(|json| prefixed_keys(json, &mut taken)),
             }
         }
-        keys = Keys::avoiding(&taken);
+        explicit_keys = Some(Rc::new(Keys::avoiding(&taken)));
     }
     Err(Error::value(
         "the value serializes differently each time, so its markers cannot be told from its data",
@@ -1177,10 +1253,9 @@ fn unmarked(json: Json, keys: &Keys, references: &[Reference], tagged: &[Tagged]
 /// [`Dynamic`]s it serializes cross as themselves, as in [`arg`]. For
 /// serializations done elsewhere (an event's type-erased codec).
 pub(crate) fn encode_with(produce: impl FnOnce() -> Result<Json, String>) -> Result<Value, Error> {
-    let keys = Keys::new(NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let previous = ENCODING.with(|current| current.replace(Some(Vec::new())));
     let previous_tagged = ENCODING_TAGGED.with(|current| current.replace(Some(Vec::new())));
-    let json = with_keys(&keys, produce);
+    let (json, used_keys) = with_keys(None, produce);
     let references = ENCODING
         .with(|current| current.replace(previous))
         .unwrap_or_default();
@@ -1191,6 +1266,7 @@ pub(crate) fn encode_with(produce: impl FnOnce() -> Result<Json, String>) -> Res
     if references.is_empty() && tagged.is_empty() {
         return Ok(Value::Data(json));
     }
+    let keys = used_keys.expect("encode_keys minted when recording markers");
     Ok(unmarked(json, &keys, &references, &tagged))
 }
 
@@ -1202,25 +1278,29 @@ pub(crate) fn decode_with<R>(
     value: Value,
     consume: impl FnOnce(Json) -> Result<R, String>,
 ) -> Result<R, Error> {
+    if is_pure_data(&value) {
+        let json = into_pure_json(value);
+        return with_no_keys(|| consume(json)).map_err(Error::value);
+    }
     let mut taken = std::collections::HashSet::new();
     value_keys(&value, &mut taken);
-    let keys = Keys::avoiding(&taken);
+    let keys = Rc::new(Keys::avoiding(&taken));
     let mut references = Vec::new();
     let mut tagged = Vec::new();
     let json = marked(value, &keys, &mut references, &mut tagged);
-    decoding(&keys, references, tagged, || consume(json)).map_err(Error::value)
+    decoding(keys, references, tagged, || consume(json)).map_err(Error::value)
 }
 
 /// Run `operation` as a decode with `keys` and these tables.
 fn decoding<R>(
-    keys: &Keys,
+    keys: Rc<Keys>,
     references: Vec<Reference>,
     tagged: Vec<Tagged>,
     operation: impl FnOnce() -> R,
 ) -> R {
     let previous = DECODING.with(|current| current.replace(references));
     let previous_tagged = DECODING_TAGGED.with(|current| current.replace(tagged));
-    let result = with_keys(keys, operation);
+    let result = with_keys(Some(keys), operation).0;
     DECODING.with(|current| current.replace(previous));
     DECODING_TAGGED.with(|current| current.replace(previous_tagged));
     result
@@ -1234,10 +1314,9 @@ pub(crate) fn transcode_with<R>(
     produce: impl FnOnce() -> Result<Json, String>,
     consume: impl FnOnce(Json) -> Result<R, String>,
 ) -> Result<R, String> {
-    let keys = Keys::new(NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let previous = ENCODING.with(|current| current.replace(Some(Vec::new())));
     let previous_tagged = ENCODING_TAGGED.with(|current| current.replace(Some(Vec::new())));
-    let json = with_keys(&keys, produce);
+    let (json, used_keys) = with_keys(None, produce);
     let references = ENCODING
         .with(|current| current.replace(previous))
         .unwrap_or_default();
@@ -1245,7 +1324,11 @@ pub(crate) fn transcode_with<R>(
         .with(|current| current.replace(previous_tagged))
         .unwrap_or_default();
     let json = json?;
-    decoding(&keys, references, tagged, || consume(json))
+    if references.is_empty() && tagged.is_empty() {
+        return with_no_keys(|| consume(json));
+    }
+    let keys = used_keys.expect("encode_keys minted when recording markers");
+    decoding(keys, references, tagged, || consume(json))
 }
 
 /// Any session value inside serde data, kept as it is: in an encode (or a
@@ -1258,7 +1341,25 @@ pub struct Dynamic(pub Value);
 
 impl Serialize for Dynamic {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Some(keys) = current_keys().filter(|_| ENCODING.with(|e| e.borrow().is_some())) else {
+        if !ENCODING.with(|e| e.borrow().is_some()) {
+            return self
+                .0
+                .clone()
+                .json()
+                .map_err(ser::Error::custom)?
+                .serialize(serializer);
+        }
+        if matches!(self.0, Value::Signal) {
+            return Err(ser::Error::custom("a signal cannot be passed as data"));
+        }
+        if is_pure_data(&self.0) {
+            return match &self.0 {
+                Value::Data(json) => json.serialize(serializer),
+                Value::Undefined => Json::Null.serialize(serializer),
+                other => into_pure_json(other.clone()).serialize(serializer),
+            };
+        }
+        let Some(keys) = encode_keys() else {
             return self
                 .0
                 .clone()
@@ -1266,9 +1367,6 @@ impl Serialize for Dynamic {
                 .map_err(ser::Error::custom)?
                 .serialize(serializer);
         };
-        if matches!(self.0, Value::Signal) {
-            return Err(ser::Error::custom("a signal cannot be passed as data"));
-        }
         let mut references = Vec::new();
         let mut tagged = Vec::new();
         // Recorded with indices after what this encode recorded already.

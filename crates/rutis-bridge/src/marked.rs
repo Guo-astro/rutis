@@ -553,26 +553,31 @@ impl BadArgument {
     /// What decoding argument `argument` (`value`) said (`why`), in the
     /// caller's words: `Missing` for an argument not passed, `Wrong` for a
     /// value of another type, saying what it should be and what it is.
-    fn of_decoding(argument: usize, value: &Value, why: &str) -> Self {
+    fn of_decoding(
+        argument: usize,
+        is_undefined: bool,
+        object_source: Option<&str>,
+        why: &str,
+    ) -> Self {
         let raw = why
             .rsplit_once(", expected ")
             .map(|(_, expected)| expected.trim());
-        if let Value::Reference(reference) = value {
-            if let Some(from) = reference.object_source() {
-                let expected = match raw.and_then(|raw| raw.strip_prefix("struct ")) {
-                    Some(name) => format!("a {name}"),
-                    None => raw.map(expected_in_words).unwrap_or_else(|| "data".into()),
-                };
-                return Self::Object {
-                    argument,
-                    expected,
-                    from: Some(from.to_owned()).filter(|from| !from.is_empty()),
-                };
-            }
+        if let Some(from) = object_source {
+            let expected = match raw.and_then(|raw| raw.strip_prefix("struct ")) {
+                Some(name) => format!("a {name}"),
+                None => raw.map(expected_in_words).unwrap_or_else(|| "data".into()),
+            };
+            return Self::Object {
+                argument,
+                expected,
+                from: Some(from.to_owned()).filter(|from| !from.is_empty()),
+            };
         }
         let expected = raw.map(expected_in_words);
-        if let (Value::Undefined, Some(expected)) = (value, expected.clone()) {
-            return Self::Missing { argument, expected };
+        if is_undefined {
+            if let Some(expected) = expected.clone() {
+                return Self::Missing { argument, expected };
+            }
         }
         let unexpected = why
             .strip_prefix("invalid type: ")
@@ -755,7 +760,11 @@ impl Wire for BridgeWire {
             })
             .map_err(call_error);
         };
-        let shown = value.clone();
+        let is_undefined = matches!(value, Value::Undefined);
+        let object_source = match &value {
+            Value::Reference(reference) => reference.object_source().map(str::to_owned),
+            _ => None,
+        };
         let decoded = crate::session::decode_data_with(value, |json| {
             into(&mut <dyn erased_serde::Deserializer>::erase(json))
                 .map_err(|error| error.to_string())
@@ -769,17 +778,22 @@ impl Wire for BridgeWire {
                 // An object is refused before the parameter's type is seen:
                 // what that type is, serde says of a value it does not take
                 // (`true`; a boolean parameter takes it).
-                let why = match &shown {
-                    Value::Reference(reference) if reference.object_source().is_some() => {
-                        let probe = serde_json::Value::Bool(true);
-                        match into(&mut <dyn erased_serde::Deserializer>::erase(probe)) {
-                            Err(error) => error.to_string(),
-                            Ok(()) => "invalid type: an object, expected a boolean".into(),
-                        }
+                let why = if object_source.is_some() {
+                    let probe = serde_json::Value::Bool(true);
+                    match into(&mut <dyn erased_serde::Deserializer>::erase(probe)) {
+                        Err(error) => error.to_string(),
+                        Ok(()) => "invalid type: an object, expected a boolean".into(),
                     }
-                    _ => why,
+                } else {
+                    why
                 };
-                Err(BadArgument::of_decoding(position, &shown, &why).into())
+                Err(BadArgument::of_decoding(
+                    position,
+                    is_undefined,
+                    object_source.as_deref(),
+                    &why,
+                )
+                .into())
             }
             Err(error) => Err(call_error(error)),
         }

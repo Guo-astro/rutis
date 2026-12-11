@@ -47,6 +47,37 @@ pub trait RemoteListener: Send + Sync + 'static {
     fn id(&self) -> Option<&str> {
         None
     }
+
+    /// Opaque batching key: contiguous remote entries returning the same
+    /// `Some(key)` can be invoked in one batched round-trip (`call_batch` /
+    /// `call_batch_sync`).
+    fn batch_key(&self) -> Option<u64> {
+        None
+    }
+
+    /// Batched async invocation (`serial`, `parallel`, `emit`) for contiguous
+    /// remote listeners sharing [`RemoteListener::batch_key`]. Return `None`
+    /// to fall back to individual `call` invocations.
+    fn call_batch<'a>(
+        &'a self,
+        ids: &'a [&'a str],
+        call: RemoteCall<'a>,
+    ) -> Option<BoxFuture<'a, Result<Option<Value>, Error>>> {
+        let _ = (ids, call);
+        None
+    }
+
+    /// Batched sync invocation (`bail`) for contiguous remote listeners
+    /// sharing [`RemoteListener::batch_key`]. Return `None` to fall back to
+    /// individual `call_sync` invocations.
+    fn call_batch_sync(
+        &self,
+        ids: &[&str],
+        call: RemoteSyncCall<'_>,
+    ) -> Option<Result<Option<Value>, Error>> {
+        let _ = (ids, call);
+        None
+    }
 }
 
 /// One async call of a remote entry.

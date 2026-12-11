@@ -133,6 +133,14 @@ impl crate::channel::Receiver for First {
             None => self.rest.recv(),
         }
     }
+
+    fn supports_binary_framing(&self) -> bool {
+        self.rest.supports_binary_framing()
+    }
+
+    fn enable_binary_framing(&mut self) {
+        self.rest.enable_binary_framing();
+    }
 }
 
 #[cfg(test)]

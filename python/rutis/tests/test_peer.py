@@ -223,6 +223,59 @@ class PeerTests(background.IsolatedAsyncioTestCase):
         self.assertEqual(told[1][1].name, "BindingError")
 
 
+class BlockedDrainTests(background.IsolatedAsyncioTestCase):
+    """A frame that arrives while a synchronous call holds the session is
+    drained once that call ends (#1506): no frame after it may come to
+    schedule that drain."""
+
+    async def asyncSetUp(self):
+        self.ours, self.theirs = socket.socketpair()
+        self.theirs.settimeout(HANG_GUARD)
+        self.peer = Peer(self.ours, self.dispatch, endpoint=LOCAL)
+        self.peer._receive(hello())
+        self.lines = self.theirs.makefile("rb")
+
+    async def asyncTearDown(self):
+        self.peer.close()
+        self.lines.close()
+        self.ours.close()
+        self.theirs.close()
+
+    def read(self):
+        return json.loads(self.lines.readline())
+
+    def dispatch(self, target, method, args):
+        if method == "hold":
+            # The far end's next frame arrives while this call runs, and no
+            # frame follows it.
+            self.peer._deliver({
+                "op": "invoke",
+                "id": "main:2",
+                "path": [],
+                "target": "",
+                "method": "echo",
+                "args": {"type": "list", "value": []},
+            })
+        return 1
+
+    async def test_a_frame_behind_a_synchronous_call_drains_when_it_ends(self):
+        self.peer._deliver({
+            "op": "invoke",
+            "id": "main:1",
+            "path": [],
+            "target": "",
+            "method": "hold",
+            "args": {"type": "list", "value": []},
+            "sync": True,
+        })
+        # `main:1` runs on the loop, which delivers `main:2` while it holds
+        # the session; once it ends, both are answered.
+        first = await within("the synchronous call", asyncio.to_thread(self.read))
+        second = await within("the frame behind it", asyncio.to_thread(self.read))
+        self.assertEqual((first["id"], first["op"]), ("main:1", "return"))
+        self.assertEqual((second["id"], second["op"]), ("main:2", "return"))
+
+
 class AsyncMethodTests(background.IsolatedAsyncioTestCase):
     """`async def` methods start at once, like JS async functions (#196):
     the first step runs before the reply, so one that never suspends is
