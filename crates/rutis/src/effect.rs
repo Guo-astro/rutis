@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
 
@@ -55,7 +56,7 @@ pub(crate) enum Origin {
     /// A child plugin's unload: the child says what it waits for.
     Mount,
     /// Anything else, by its label.
-    Other,
+    Other(Cow<'static, str>),
 }
 
 /// A registered cleanup, kept apart from the code that registered it. The
@@ -68,8 +69,6 @@ pub(crate) enum Origin {
 pub(crate) struct EffectRecord {
     /// `crate::sync`: a shuttle mutex in the shuttle models (#179).
     st: crate::sync::Mutex<EffectState>,
-    /// What the Stuck hint calls it ([`Origin::Other`]).
-    label: String,
     origin: Origin,
     notify: Notify,
     owner: Option<Weak<FiberInner>>,
@@ -82,7 +81,7 @@ enum EffectState {
 }
 
 impl EffectState {
-    #[cfg(not(all(test, rutis_shuttle)))]
+    #[cfg(not(rutis_shuttle))]
     #[inline]
     fn done_error(&self) -> Option<Arc<ErrorKind>> {
         match self {
@@ -93,27 +92,20 @@ impl EffectState {
 }
 
 impl EffectRecord {
-    pub(crate) fn from(
-        effect: Effect,
-        label: String,
-        origin: Origin,
-        owner: Weak<FiberInner>,
-    ) -> Arc<Self> {
+    pub(crate) fn from(effect: Effect, origin: Origin, owner: Weak<FiberInner>) -> Arc<Self> {
         let mut cleanups = Vec::new();
         effect.into_cleanups(&mut cleanups);
         Arc::new(Self {
             st: crate::sync::Mutex::new(EffectState::Live(cleanups)),
-            label,
             origin,
             notify: Notify::new(),
             owner: Some(owner),
         })
     }
 
-    /// Where it came from and its label, while its cleanups run.
-    pub(crate) fn draining(&self) -> Option<(&Origin, &str)> {
-        matches!(&*self.st.lock().unwrap(), EffectState::Draining)
-            .then_some((&self.origin, self.label.as_str()))
+    /// Where it came from, while its cleanups run.
+    pub(crate) fn draining(&self) -> Option<&Origin> {
+        matches!(&*self.st.lock().unwrap(), EffectState::Draining).then_some(&self.origin)
     }
 
     /// Runs the cleanups. The first caller moves them into a separate task;
@@ -170,9 +162,9 @@ impl EffectRecord {
                 }
                 this.finish(err);
             };
-            #[cfg(all(test, rutis_shuttle))]
+            #[cfg(rutis_shuttle)]
             crate::sync::spawn(handle, run_fut);
-            #[cfg(not(all(test, rutis_shuttle)))]
+            #[cfg(not(rutis_shuttle))]
             match crate::bus::run::first_poll(run_fut).await {
                 crate::bus::run::Started::Done(()) => {
                     return match self.st.lock().unwrap().done_error() {

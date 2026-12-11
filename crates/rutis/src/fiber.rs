@@ -160,7 +160,7 @@ pub(crate) fn stuck_below(top: &Arc<FiberInner>) -> Vec<Stuck> {
                     .collect();
                 let mut busy = false;
                 for record in &records {
-                    let Some((origin, label)) = record.draining() else {
+                    let Some(origin) = record.draining() else {
                         continue;
                     };
                     busy = true;
@@ -177,7 +177,7 @@ pub(crate) fn stuck_below(top: &Arc<FiberInner>) -> Vec<Stuck> {
                         _ if root => continue,
                         Origin::Provide(key) => format!("still withdrawing {}", name(key)),
                         Origin::Apply => "still running the cleanup its apply returned".into(),
-                        Origin::Other => format!("still running the cleanup {label}"),
+                        Origin::Other(label) => format!("still running the cleanup {label}"),
                     };
                     push(doing);
                 }
@@ -387,7 +387,7 @@ pub(crate) struct FiberInner {
     pub shutdown_inner: Mutex<Option<Arc<TransitionTask>>>,
     /// The task running this fiber's `drive` loop (`crate::sync`'s spawn
     /// stand-in: the host runtime's, or shuttle's in a model).
-    pub driver: Mutex<Option<crate::sync::Task<()>>>,
+    pub driver: crate::sync::Mutex<Option<crate::sync::Task<()>>>,
     /// The cancellation token of the current generation: each load creates a
     /// new one, and an unload cancels it. Dispose, restart and withdrawal cancel
     /// it before queueing their intent, so a running `apply` can return through
@@ -903,6 +903,18 @@ impl FiberInner {
 
     /// Under the transition lock: change the state, queue the status event in
     /// order and publish the snapshot. The lock is never held across an await.
+    #[inline]
+    fn has_status_tap(&self) -> bool {
+        #[cfg(all(test, rutis_shuttle))]
+        {
+            self.status_tap.lock().unwrap().is_some()
+        }
+        #[cfg(not(all(test, rutis_shuttle)))]
+        {
+            false
+        }
+    }
+
     fn set_state(&self, tr: &mut Trans, new: FiberState) {
         let old = tr.state;
         if old == new {
@@ -916,7 +928,7 @@ impl FiberInner {
         self.owner.publish_lifecycle(tr.generation, new);
         self.publish_live(tr);
         tr.seq += 1;
-        if cfg!(all(test, rutis_shuttle)) || !self.ctx.events().is_silent() {
+        if self.has_status_tap() || !self.ctx.events().is_silent() {
             tr.status_queue.push(FiberStatusChanged {
                 plugin_id: self.id,
                 seq: tr.seq,
@@ -1201,7 +1213,6 @@ impl FiberInner {
                 if !matches!(effect, Effect::Done) {
                     let record = EffectRecord::from(
                         effect,
-                        String::new(),
                         crate::effect::Origin::Apply,
                         Arc::downgrade(this),
                     );
@@ -1966,7 +1977,7 @@ fn spawn_fiber_inner(
             has_pending_status: std::sync::atomic::AtomicBool::new(false),
             shutdown_task: Mutex::new(None),
             shutdown_inner: Mutex::new(None),
-            driver: Mutex::new(None),
+            driver: crate::sync::Mutex::new(None),
             #[cfg(all(test, rutis_shuttle))]
             status_tap: std::sync::Mutex::new(None),
         }

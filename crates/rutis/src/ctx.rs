@@ -837,7 +837,7 @@ impl Ctx {
         Fut: Future<Output = Result<(), Error>> + Send + 'static,
     {
         let origin = crate::effect::Origin::Effect(std::panic::Location::caller());
-        let record = self.register_effect_named("anonymous".into(), origin, move || {
+        let record = self.register_effect_named(origin, move || {
             let cleanup = f();
             Effect::AsyncDisposer(Box::new(move || Box::pin(cleanup)))
         })?;
@@ -863,7 +863,7 @@ impl Ctx {
         let cancel = self.cancellation_token().child_token();
         let (exited_tx, mut exited_rx) = tokio::sync::watch::channel(false);
         let cleanup_cancel = cancel.clone();
-        let record = self.register_effect_named("timer".into(), origin, move || {
+        let record = self.register_effect_named(origin, move || {
             Effect::AsyncDisposer(Box::new(move || {
                 Box::pin(async move {
                     cleanup_cancel.cancel();
@@ -938,7 +938,7 @@ impl Ctx {
         let cancel = self.cancellation_token().child_token();
         let (exited_tx, mut exited_rx) = tokio::sync::watch::channel(false);
         let cleanup_cancel = cancel.clone();
-        let record = self.register_effect_named("timer".into(), origin, move || {
+        let record = self.register_effect_named(origin, move || {
             Effect::AsyncDisposer(Box::new(move || {
                 Box::pin(async move {
                     cleanup_cancel.cancel();
@@ -1077,9 +1077,14 @@ impl Ctx {
             Some(Ok(exposed)) => Ok((crate::service::chain(exposed, native), binding)),
             Some(Err(error)) => {
                 // Only a race with another provide of the name, or the
-                // provider unloading meanwhile, gets here: the native
-                // service goes with the refusal, on this root's runtime
-                // whether or not the caller runs on one.
+                // provider unloading meanwhile, gets here: mark the native
+                // binding removing at once so a subsequent provide cannot
+                // collide with the unpolled rollback task, then spawn the
+                // cleanup on this root's runtime.
+                self.0
+                    .shared
+                    .registry
+                    .mark_removing_if(&key, scope.as_ref(), &binding);
                 self.handle().spawn(native.dispose());
                 Err(error)
             }
@@ -1122,7 +1127,6 @@ impl Ctx {
         let event_scope = scope.clone();
         let shared = self.0.shared.clone();
         let named = self.key_name(&key);
-        let label = String::new();
         let inserted = Arc::new(Mutex::new(None));
         let inserted_slot = inserted.clone();
         let announced = Arc::new(Mutex::new(None));
@@ -1131,7 +1135,6 @@ impl Ctx {
         let origin = crate::effect::Origin::Provide(key.clone());
         let ctx = self;
         let disposer = self.register_internal_effect_announced(
-            label,
             origin,
             move |fiber, provider_gen, state| {
                 // Admission and the fiber transition lock cover both the binding and
@@ -1248,21 +1251,20 @@ impl Ctx {
     /// user code or try to acquire the admission lock again.
     pub(crate) fn register_internal_effect_named(
         &self,
-        label: String,
+        label: impl Into<std::borrow::Cow<'static, str>>,
         f: impl FnOnce(&Arc<FiberInner>, u64, FiberState) -> Result<Effect, Error>,
     ) -> Result<Disposer, Error> {
-        self.register_internal_effect(label, crate::effect::Origin::Other, f)
+        self.register_internal_effect(crate::effect::Origin::Other(label.into()), f)
     }
 
     /// [`register_internal_effect_named`](Self::register_internal_effect_named),
     /// saying where the cleanup comes from.
     pub(crate) fn register_internal_effect(
         &self,
-        label: String,
         origin: crate::effect::Origin,
         f: impl FnOnce(&Arc<FiberInner>, u64, FiberState) -> Result<Effect, Error>,
     ) -> Result<Disposer, Error> {
-        self.register_internal_effect_announced(label, origin, f, || {})
+        self.register_internal_effect_announced(origin, f, || {})
     }
 
     /// [`register_internal_effect`](Self::register_internal_effect) with a
@@ -1272,7 +1274,6 @@ impl Ctx {
     /// try to acquire the admission lock again.
     pub(crate) fn register_internal_effect_announced(
         &self,
-        label: String,
         origin: crate::effect::Origin,
         f: impl FnOnce(&Arc<FiberInner>, u64, FiberState) -> Result<Effect, Error>,
         announce: impl FnOnce(),
@@ -1286,7 +1287,7 @@ impl Ctx {
             return Err(ErrorKind::InactiveEffect.into());
         }
         let effect = f(&fiber, tr.generation, tr.state)?;
-        let record = EffectRecord::from(effect, label, origin, self.0.fiber.clone());
+        let record = EffectRecord::from(effect, origin, self.0.fiber.clone());
         fiber.push_effect(record.clone());
         drop(tr);
         announce();
@@ -1317,12 +1318,7 @@ impl Ctx {
         if matches!(tr.state, FiberState::Unloading | FiberState::Disposed) {
             return Err(ErrorKind::InactiveEffect.into());
         }
-        let record = EffectRecord::from(
-            make(),
-            String::new(),
-            crate::effect::Origin::Mount,
-            self.0.fiber.clone(),
-        );
+        let record = EffectRecord::from(make(), crate::effect::Origin::Mount, self.0.fiber.clone());
         parent.push_effect(record.clone());
         *child.mount.lock().unwrap() = Some(record.clone());
         Ok(record)
@@ -1344,7 +1340,6 @@ impl Ctx {
     /// unload still runs it.
     pub(crate) fn register_effect_named(
         &self,
-        label: String,
         origin: crate::effect::Origin,
         f: impl FnOnce() -> Effect,
     ) -> Result<Arc<EffectRecord>, Error> {
@@ -1373,7 +1368,7 @@ impl Ctx {
         // factory 锁外执行;但"状态检查 + effects 入队"必须在同一临界区
         //(transition → effects 嵌套,锁序无反向):否则检查通过后驱动恰好
         // 卸载取走 effects,新记录漏掉本轮清理而泄漏(评审 P1)
-        let record = EffectRecord::from(f(), label, origin, self.0.fiber.clone());
+        let record = EffectRecord::from(f(), origin, self.0.fiber.clone());
         let handle = self.handle().clone();
         {
             let tr = fiber.transition.lock().unwrap();
@@ -1490,7 +1485,14 @@ impl Ctx {
         rx: Option<tokio::sync::mpsc::UnboundedReceiver<Intent>>,
     ) -> FiberView {
         let view = FiberView::from_inner(fiber.clone());
+        // Only `stop_driver` (inside `drive`) or `spawn_fiber_inner` on a
+        // closed parent clears `alive`. Since `drive` has not started while
+        // `rx` is `Some`, `!alive` here implies `rx` is `None`.
         if !fiber.alive.load(Ordering::SeqCst) {
+            debug_assert!(
+                rx.is_none(),
+                "deferred rx must be None when fiber is not alive"
+            );
             return view;
         }
         let child = view.clone();
@@ -2040,7 +2042,10 @@ impl crate::internal::CtxInternal for Ctx {
         label: impl Into<String>,
         f: impl FnOnce() -> Effect,
     ) -> Result<Disposer, Error> {
-        let record = self.register_effect_named(label.into(), crate::effect::Origin::Other, f)?;
+        let record = self.register_effect_named(
+            crate::effect::Origin::Other(std::borrow::Cow::Owned(label.into())),
+            f,
+        )?;
         Ok(self.record_disposer(record))
     }
 
@@ -2210,6 +2215,33 @@ mod tests {
         assert!(root_view.inner.children.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn deferred_child_created_before_root_closes_but_mounted_afterward_never_applies() {
+        let ctx = Ctx::root().unwrap();
+        let root_view = ctx.root_view().unwrap();
+        let applies = Arc::new(AtomicUsize::new(0));
+        // Exercise the exact deferred-driver window: root shutdown starts
+        // while `fiber.driver` is still `None` and `rx` sits on `mount_fiber`'s
+        // stack.
+        let (fiber, rx) = spawn_fiber_deferred(
+            ctx.shared(),
+            Some(&ctx),
+            Some(Arc::new(ApplyProbe(applies.clone()))),
+            false,
+        );
+        assert!(rx.is_some());
+        let root_shutdown = ctx.shutdown();
+        let child = ctx.mount_fiber(fiber, rx);
+        root_shutdown.await.unwrap();
+        child.shutdown().await.unwrap();
+        assert_eq!(applies.load(Ordering::SeqCst), 0);
+        assert_eq!(child.state().state, FiberState::Disposed);
+        assert!(child.inner.effects.lock().unwrap().is_empty());
+        assert!(child.inner.driver.lock().unwrap().is_none());
+        assert!(ctx.shared().registry.bindings_snapshot().is_empty());
+        assert!(root_view.inner.children.lock().unwrap().is_empty());
+    }
+
     /// A binding's `Provided` is announced in the registration's critical
     /// section (#622): an unload sets `Unloading` under the same admission
     /// before its cleanup can withdraw the binding, so the removal cannot be
@@ -2224,8 +2256,7 @@ mod tests {
         let held = Arc::new(AtomicBool::new(false));
         let probe = held.clone();
         ctx.register_internal_effect_announced(
-            "announcement probe".into(),
-            crate::effect::Origin::Other,
+            crate::effect::Origin::Other(std::borrow::Cow::Borrowed("announcement probe")),
             |_, _, _| Ok(Effect::Done),
             move || {
                 probe.store(shared.admission.try_lock().is_err(), Ordering::SeqCst);
