@@ -1,3 +1,4 @@
+use std::any::TypeId;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -16,8 +17,9 @@ use crate::error::{
     default_sink, Error, ErrorKind, ErrorSink, ServiceReadError, ServiceReadFailure,
 };
 use crate::fiber::{
-    join_task, mark_subtree_lineage, publish_subtree_closing, spawn_fiber, DisposeWaitError,
-    FiberInner, FiberState, FiberView, Intent, Owner, OwnerState, PluginId, TransitionTask,
+    join_task, mark_subtree_lineage, publish_subtree_closing, spawn_fiber, spawn_fiber_deferred,
+    DisposeWaitError, FiberInner, FiberState, FiberView, Intent, Owner, OwnerState, PluginId,
+    TransitionTask,
 };
 use crate::host::CtxHost;
 use crate::instrument::InstrumentMode;
@@ -28,7 +30,7 @@ use crate::observability::{
     outcome_of, Instrumentation, ObservabilitySnapshot, OperationId, Phase, SITE_SERVICE_LOOKUP,
 };
 use crate::plugin::{DynPlugin, PluginFactory};
-use crate::registry::{Binding, Registry, StoredValue, ValueSlot};
+use crate::registry::{Binding, PlainGet, Registry, StoredValue, ValueSlot};
 use crate::writer::ServiceWriter;
 
 pub(crate) struct Shared {
@@ -66,6 +68,14 @@ impl Shared {
     }
 }
 
+/// Cached plain dependency slot for lock-free `Ctx::require::<T>()` verification.
+/// Populated only after `require_inner_impl` verifies declaration, non-self-access,
+/// and records `ServiceAccess` in `fiber.accesses`; reset on `FiberInner::load()`.
+pub(crate) struct PlainInjectSlot {
+    pub(crate) type_id: TypeId,
+    pub(crate) recorded_binding: AtomicU64,
+}
+
 pub(crate) struct CtxInner {
     pub(crate) shared: Arc<Shared>,
     pub(crate) parent: Option<Ctx>,
@@ -73,6 +83,7 @@ pub(crate) struct CtxInner {
     pub(crate) owner: Arc<Owner>,
     pub(crate) isolate: Option<(TypeKey, ScopeId)>,
     pub(crate) has_isolate: bool,
+    pub(crate) plain_injects: Option<Arc<[PlainInjectSlot]>>,
     pub(crate) instance: InstanceId,
     pub(crate) plugin_id: PluginId,
     pub(crate) closing: Arc<AtomicBool>,
@@ -174,6 +185,7 @@ impl Ctx {
         fiber: Weak<FiberInner>,
         owner: Arc<Owner>,
         isolate: Option<(TypeKey, ScopeId)>,
+        plain_injects: Option<Arc<[PlainInjectSlot]>>,
         instance: InstanceId,
         plugin_id: PluginId,
         closing: Arc<AtomicBool>,
@@ -186,6 +198,7 @@ impl Ctx {
             owner,
             isolate,
             has_isolate,
+            plain_injects: if has_isolate { None } else { plain_injects },
             instance,
             plugin_id,
             closing,
@@ -209,6 +222,7 @@ impl Ctx {
             owner,
             isolate: None,
             has_isolate: false,
+            plain_injects: None,
             instance,
             plugin_id,
             closing,
@@ -217,15 +231,38 @@ impl Ctx {
         }))
     }
 
+    #[inline]
+    pub(crate) fn has_isolate(&self) -> bool {
+        self.0.has_isolate
+    }
+
+    #[inline]
+    pub(crate) fn plain_injects(&self) -> Option<&Arc<[PlainInjectSlot]>> {
+        self.0.plain_injects.as_ref()
+    }
+
+    pub(crate) fn reset_plain_inject_cache(&self) {
+        if let Some(slots) = &self.0.plain_injects {
+            for slot in slots.iter() {
+                slot.recorded_binding.store(0, Ordering::Release);
+            }
+        }
+    }
+
     pub(crate) fn weak_fiber(&self) -> Weak<FiberInner> {
         self.0.fiber.clone()
     }
 
+    #[cfg(all(test, rutis_shuttle))]
     pub(crate) fn for_generation(&self, generation: u64) -> Self {
         self.for_generation_with_token(generation, self.cancellation_token())
     }
 
-    fn for_generation_with_token(&self, generation: u64, token: CancellationToken) -> Self {
+    pub(crate) fn for_generation_with_token(
+        &self,
+        generation: u64,
+        token: CancellationToken,
+    ) -> Self {
         Self(Arc::new(CtxInner {
             shared: self.0.shared.clone(),
             parent: self.0.parent.clone(),
@@ -233,6 +270,7 @@ impl Ctx {
             owner: self.0.owner.clone(),
             isolate: self.0.isolate.clone(),
             has_isolate: self.0.has_isolate,
+            plain_injects: self.0.plain_injects.clone(),
             instance: self.0.instance,
             plugin_id: self.0.plugin_id,
             closing: self.0.closing.clone(),
@@ -372,15 +410,19 @@ impl Ctx {
 
     /// The scope for `key`: walks up the parent contexts and takes the nearest
     /// isolate of that key.
+    #[inline]
     pub(crate) fn scope_for(&self, key: &TypeKey) -> Option<ScopeId> {
-        let mut current = Some(self.clone());
+        if !self.0.has_isolate {
+            return None;
+        }
+        let mut current: Option<&CtxInner> = Some(&self.0);
         while let Some(ctx) = current {
-            if let Some((k, scope)) = &ctx.0.isolate {
+            if let Some((k, scope)) = &ctx.isolate {
                 if k == key {
                     return Some(scope.clone());
                 }
             }
-            current = ctx.0.parent.clone();
+            current = ctx.parent.as_ref().map(|p| &*p.0);
         }
         None
     }
@@ -395,7 +437,13 @@ impl Ctx {
     /// An optional read: it does not gate and creates no reload relation;
     /// diagnostics record it as an undeclared access. `T` may be a trait
     /// object. Services a plugin needs go in its `Deps`.
+    #[inline]
     pub fn get<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        if !self.0.has_isolate && self.0.owner.is_active_alive() {
+            if let PlainGet::Hit(result) = self.0.shared.registry.get_plain_active::<T>() {
+                return result;
+            }
+        }
         self.read_optional::<T>(TypeKey::of::<T>())
     }
 
@@ -642,6 +690,20 @@ impl Ctx {
                     failure: reason,
                 },
             );
+            if result.is_ok() && !self.0.has_isolate && provision.is_none() && !own_service {
+                if let (Some(slots), Some(binding), Some(tid)) =
+                    (&self.0.plain_injects, binding.as_ref(), key.plain_type_id())
+                {
+                    if binding.id != 0 {
+                        for slot in slots.iter() {
+                            if slot.type_id == tid {
+                                slot.recorded_binding.store(binding.id, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
         result
     }
@@ -690,7 +752,7 @@ impl Ctx {
                 return (None, found);
             }
         }
-        (binding.value.snapshot().downcast::<T>(), found)
+        (binding.value.downcast::<T>(), found)
     }
 
     fn record_access(
@@ -775,7 +837,7 @@ impl Ctx {
         Fut: Future<Output = Result<(), Error>> + Send + 'static,
     {
         let origin = crate::effect::Origin::Effect(std::panic::Location::caller());
-        let record = self.register_effect_named("anonymous".into(), origin, move || {
+        let record = self.register_effect_named(origin, move || {
             let cleanup = f();
             Effect::AsyncDisposer(Box::new(move || Box::pin(cleanup)))
         })?;
@@ -801,7 +863,7 @@ impl Ctx {
         let cancel = self.cancellation_token().child_token();
         let (exited_tx, mut exited_rx) = tokio::sync::watch::channel(false);
         let cleanup_cancel = cancel.clone();
-        let record = self.register_effect_named("timer".into(), origin, move || {
+        let record = self.register_effect_named(origin, move || {
             Effect::AsyncDisposer(Box::new(move || {
                 Box::pin(async move {
                     cleanup_cancel.cancel();
@@ -876,7 +938,7 @@ impl Ctx {
         let cancel = self.cancellation_token().child_token();
         let (exited_tx, mut exited_rx) = tokio::sync::watch::channel(false);
         let cleanup_cancel = cancel.clone();
-        let record = self.register_effect_named("timer".into(), origin, move || {
+        let record = self.register_effect_named(origin, move || {
             Effect::AsyncDisposer(Box::new(move || {
                 Box::pin(async move {
                     cleanup_cancel.cancel();
@@ -1015,9 +1077,14 @@ impl Ctx {
             Some(Ok(exposed)) => Ok((crate::service::chain(exposed, native), binding)),
             Some(Err(error)) => {
                 // Only a race with another provide of the name, or the
-                // provider unloading meanwhile, gets here: the native
-                // service goes with the refusal, on this root's runtime
-                // whether or not the caller runs on one.
+                // provider unloading meanwhile, gets here: mark the native
+                // binding removing at once so a subsequent provide cannot
+                // collide with the unpolled rollback task, then spawn the
+                // cleanup on this root's runtime.
+                self.0
+                    .shared
+                    .registry
+                    .mark_removing_if(&key, scope.as_ref(), &binding);
                 self.handle().spawn(native.dispose());
                 Err(error)
             }
@@ -1060,7 +1127,6 @@ impl Ctx {
         let event_scope = scope.clone();
         let shared = self.0.shared.clone();
         let named = self.key_name(&key);
-        let label = format!("service provide: {}", key.describe());
         let inserted = Arc::new(Mutex::new(None));
         let inserted_slot = inserted.clone();
         let announced = Arc::new(Mutex::new(None));
@@ -1069,7 +1135,6 @@ impl Ctx {
         let origin = crate::effect::Origin::Provide(key.clone());
         let ctx = self;
         let disposer = self.register_internal_effect_announced(
-            label,
             origin,
             move |fiber, provider_gen, state| {
                 // Admission and the fiber transition lock cover both the binding and
@@ -1078,12 +1143,14 @@ impl Ctx {
                     key.clone(),
                     scope.clone(),
                     Binding {
+                        id: 0,
                         value: if mutable {
                             ValueSlot::Mutable(Mutex::new(StoredValue::new(value)))
                         } else {
                             ValueSlot::Fixed(StoredValue::new(value))
                         },
                         provider: Arc::downgrade(fiber),
+                        provider_owner: Some(fiber.owner.clone()),
                         provider_id: fiber.id,
                         provider_gen,
                         removing: AtomicBool::new(false),
@@ -1184,21 +1251,20 @@ impl Ctx {
     /// user code or try to acquire the admission lock again.
     pub(crate) fn register_internal_effect_named(
         &self,
-        label: String,
+        label: impl Into<std::borrow::Cow<'static, str>>,
         f: impl FnOnce(&Arc<FiberInner>, u64, FiberState) -> Result<Effect, Error>,
     ) -> Result<Disposer, Error> {
-        self.register_internal_effect(label, crate::effect::Origin::Other, f)
+        self.register_internal_effect(crate::effect::Origin::Other(label.into()), f)
     }
 
     /// [`register_internal_effect_named`](Self::register_internal_effect_named),
     /// saying where the cleanup comes from.
     pub(crate) fn register_internal_effect(
         &self,
-        label: String,
         origin: crate::effect::Origin,
         f: impl FnOnce(&Arc<FiberInner>, u64, FiberState) -> Result<Effect, Error>,
     ) -> Result<Disposer, Error> {
-        self.register_internal_effect_announced(label, origin, f, || {})
+        self.register_internal_effect_announced(origin, f, || {})
     }
 
     /// [`register_internal_effect`](Self::register_internal_effect) with a
@@ -1208,7 +1274,6 @@ impl Ctx {
     /// try to acquire the admission lock again.
     pub(crate) fn register_internal_effect_announced(
         &self,
-        label: String,
         origin: crate::effect::Origin,
         f: impl FnOnce(&Arc<FiberInner>, u64, FiberState) -> Result<Effect, Error>,
         announce: impl FnOnce(),
@@ -1222,7 +1287,7 @@ impl Ctx {
             return Err(ErrorKind::InactiveEffect.into());
         }
         let effect = f(&fiber, tr.generation, tr.state)?;
-        let record = EffectRecord::from(effect, label, origin, self.0.fiber.clone());
+        let record = EffectRecord::from(effect, origin, self.0.fiber.clone());
         fiber.push_effect(record.clone());
         drop(tr);
         announce();
@@ -1253,12 +1318,7 @@ impl Ctx {
         if matches!(tr.state, FiberState::Unloading | FiberState::Disposed) {
             return Err(ErrorKind::InactiveEffect.into());
         }
-        let record = EffectRecord::from(
-            make(),
-            format!("plugin mount: {} #{}", child.name, child.id.0),
-            crate::effect::Origin::Mount,
-            self.0.fiber.clone(),
-        );
+        let record = EffectRecord::from(make(), crate::effect::Origin::Mount, self.0.fiber.clone());
         parent.push_effect(record.clone());
         *child.mount.lock().unwrap() = Some(record.clone());
         Ok(record)
@@ -1280,7 +1340,6 @@ impl Ctx {
     /// unload still runs it.
     pub(crate) fn register_effect_named(
         &self,
-        label: String,
         origin: crate::effect::Origin,
         f: impl FnOnce() -> Effect,
     ) -> Result<Arc<EffectRecord>, Error> {
@@ -1309,7 +1368,7 @@ impl Ctx {
         // factory 锁外执行;但"状态检查 + effects 入队"必须在同一临界区
         //(transition → effects 嵌套,锁序无反向):否则检查通过后驱动恰好
         // 卸载取走 effects,新记录漏掉本轮清理而泄漏(评审 P1)
-        let record = EffectRecord::from(f(), label, origin, self.0.fiber.clone());
+        let record = EffectRecord::from(f(), origin, self.0.fiber.clone());
         let handle = self.handle().clone();
         {
             let tr = fiber.transition.lock().unwrap();
@@ -1341,8 +1400,9 @@ impl Ctx {
         // A copy of a plugin definition is recorded as it mounts, so it ends
         // with the definition's origin even while it waits for dependencies.
         let copy = crate::definition::copy_of(&p);
-        let fiber = spawn_fiber(&self.0.shared, Some(self), Some(Arc::new(p)), false);
-        let view = self.mount_fiber(fiber);
+        let (fiber, rx) =
+            spawn_fiber_deferred(&self.0.shared, Some(self), Some(Arc::new(p)), false);
+        let view = self.mount_fiber(fiber, rx);
         if let Some(definition) = copy {
             definition.mounted(&view);
         }
@@ -1419,9 +1479,20 @@ impl Ctx {
     /// Finishes mounting: registers the cascading dispose and posts the first
     /// load. If the parent is no longer active, the child is disposed and never
     /// loads.
-    fn mount_fiber(&self, fiber: std::sync::Arc<crate::fiber::FiberInner>) -> FiberView {
+    fn mount_fiber(
+        &self,
+        fiber: std::sync::Arc<crate::fiber::FiberInner>,
+        rx: Option<tokio::sync::mpsc::UnboundedReceiver<Intent>>,
+    ) -> FiberView {
         let view = FiberView::from_inner(fiber.clone());
+        // Only `stop_driver` (inside `drive`) or `spawn_fiber_inner` on a
+        // closed parent clears `alive`. Since `drive` has not started while
+        // `rx` is `Some`, `!alive` here implies `rx` is `None`.
         if !fiber.alive.load(Ordering::SeqCst) {
+            debug_assert!(
+                rx.is_none(),
+                "deferred rx must be None when fiber is not alive"
+            );
             return view;
         }
         let child = view.clone();
@@ -1431,22 +1502,25 @@ impl Ctx {
                 let child = child.clone();
                 let sink = sink.clone();
                 Box::pin(async move {
-                    let closing_task = {
-                        let _admission = child.inner.ctx.shared().admission.lock().unwrap();
-                        child.inner.shutdown_inner.lock().unwrap().clone()
-                    };
-                    if let Some(task) = closing_task {
-                        // Wait for the child's own cleanup, not its public
-                        // shutdown result: the latter waits for this mount to
-                        // detach and would form a parent/child cycle.
-                        let _ = join_task(&task).await;
-                        return Ok(());
+                    if child.inner.closing.load(Ordering::SeqCst) {
+                        let closing_task = {
+                            let _admission = child.inner.ctx.shared().admission.lock().unwrap();
+                            child.inner.shutdown_inner.lock().unwrap().clone()
+                        };
+                        if let Some(task) = closing_task {
+                            // Wait for the child's own cleanup, not its public
+                            // shutdown result: the latter waits for this mount to
+                            // detach and would form a parent/child cycle.
+                            let _ = join_task(&task).await;
+                            return Ok(());
+                        }
                     }
                     // 级联 dispose:parent 卸载时子尚未处置,错误仅经 sink 可见;
                     // 子已 Disposed(调用方已从 dispose() 收到同一错误)则不再
                     // 重复上报——0.2.1 子终态退出也会 drain 本记录
-                    let delivered = matches!(child.state().state, FiberState::Disposed);
-                    if let Err(e) = child.dispose().await {
+                    let delivered = child.inner.state() == FiberState::Disposed;
+                    let task = child.register_unconditional_dispose();
+                    if let Err(e) = join_task(&task).await {
                         if !delivered {
                             sink(e);
                         }
@@ -1474,6 +1548,9 @@ impl Ctx {
                     fiber.post(Intent::Dispose);
                 }
             }
+        }
+        if let Some(rx) = rx {
+            fiber.start_driver(rx);
         }
         view
     }
@@ -1781,6 +1858,7 @@ impl crate::host::CtxHost for Ctx {
             self.0.fiber.clone(),
             self.0.owner.clone(),
             Some((key.into(), Arc::from(label))),
+            None,
             self.instance(),
             self.0.plugin_id,
             self.0.closing.clone(),
@@ -1798,9 +1876,14 @@ impl crate::host::CtxHost for Ctx {
         factory: impl PluginFactory<C>,
         config: C,
     ) -> FiberView {
-        let fiber =
-            crate::fiber::spawn_factory_fiber(&self.0.shared, Some(self), factory, config, false);
-        self.mount_fiber(fiber)
+        let (fiber, rx) = crate::fiber::spawn_factory_fiber_deferred(
+            &self.0.shared,
+            Some(self),
+            factory,
+            config,
+            false,
+        );
+        self.mount_fiber(fiber, rx)
     }
 
     fn dispose_self(&self) -> Result<(), Error> {
@@ -1854,7 +1937,32 @@ impl crate::host::CtxHost for Ctx {
     }
 
     #[track_caller]
+    #[inline]
     fn require<T: ?Sized + Send + Sync + 'static>(&self) -> Result<Arc<T>, ServiceReadError> {
+        if !self.0.has_isolate {
+            #[cfg(feature = "observability")]
+            let has_metrics = self.shared().metrics().is_some();
+            #[cfg(not(feature = "observability"))]
+            let has_metrics = false;
+            if !has_metrics && self.0.owner.is_active_alive() {
+                if let Some(slots) = &self.0.plain_injects {
+                    let tid = TypeId::of::<T>();
+                    for slot in slots.iter() {
+                        if slot.type_id == tid {
+                            let recorded = slot.recorded_binding.load(Ordering::Acquire);
+                            if recorded != 0 {
+                                if let Some(value) =
+                                    self.0.shared.registry.require_plain_fast::<T>(recorded)
+                                {
+                                    return Ok(value);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         self.require_inner(TypeKey::of::<T>(), std::panic::Location::caller(), None)
     }
 
@@ -1934,7 +2042,10 @@ impl crate::internal::CtxInternal for Ctx {
         label: impl Into<String>,
         f: impl FnOnce() -> Effect,
     ) -> Result<Disposer, Error> {
-        let record = self.register_effect_named(label.into(), crate::effect::Origin::Other, f)?;
+        let record = self.register_effect_named(
+            crate::effect::Origin::Other(std::borrow::Cow::Owned(label.into())),
+            f,
+        )?;
         Ok(self.record_disposer(record))
     }
 
@@ -2093,7 +2204,34 @@ mod tests {
             false,
         );
         let root_shutdown = ctx.shutdown();
-        let child = ctx.mount_fiber(fiber);
+        let child = ctx.mount_fiber(fiber, None);
+        root_shutdown.await.unwrap();
+        child.shutdown().await.unwrap();
+        assert_eq!(applies.load(Ordering::SeqCst), 0);
+        assert_eq!(child.state().state, FiberState::Disposed);
+        assert!(child.inner.effects.lock().unwrap().is_empty());
+        assert!(child.inner.driver.lock().unwrap().is_none());
+        assert!(ctx.shared().registry.bindings_snapshot().is_empty());
+        assert!(root_view.inner.children.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deferred_child_created_before_root_closes_but_mounted_afterward_never_applies() {
+        let ctx = Ctx::root().unwrap();
+        let root_view = ctx.root_view().unwrap();
+        let applies = Arc::new(AtomicUsize::new(0));
+        // Exercise the exact deferred-driver window: root shutdown starts
+        // while `fiber.driver` is still `None` and `rx` sits on `mount_fiber`'s
+        // stack.
+        let (fiber, rx) = spawn_fiber_deferred(
+            ctx.shared(),
+            Some(&ctx),
+            Some(Arc::new(ApplyProbe(applies.clone()))),
+            false,
+        );
+        assert!(rx.is_some());
+        let root_shutdown = ctx.shutdown();
+        let child = ctx.mount_fiber(fiber, rx);
         root_shutdown.await.unwrap();
         child.shutdown().await.unwrap();
         assert_eq!(applies.load(Ordering::SeqCst), 0);
@@ -2118,8 +2256,7 @@ mod tests {
         let held = Arc::new(AtomicBool::new(false));
         let probe = held.clone();
         ctx.register_internal_effect_announced(
-            "announcement probe".into(),
-            crate::effect::Origin::Other,
+            crate::effect::Origin::Other(std::borrow::Cow::Borrowed("announcement probe")),
             |_, _, _| Ok(Effect::Done),
             move || {
                 probe.store(shared.admission.try_lock().is_err(), Ordering::SeqCst);

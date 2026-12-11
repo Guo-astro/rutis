@@ -43,11 +43,13 @@ fn scope_id(scope: u8) -> Option<ScopeId> {
 fn binding(provider: u8, mutable: bool, value: u64) -> Binding {
     let stored = StoredValue::new(Arc::new(value));
     Binding {
+        id: 0,
         value: match mutable {
             true => ValueSlot::Mutable(Mutex::new(stored)),
             false => ValueSlot::Fixed(stored),
         },
         provider: Weak::new(),
+        provider_owner: None,
         provider_id: PluginId(u64::from(provider) + 1),
         provider_gen: u64::from(provider),
         removing: std::sync::atomic::AtomicBool::new(false),

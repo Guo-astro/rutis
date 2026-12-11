@@ -266,6 +266,9 @@ pub(crate) async fn end_all(
     origin: &Arc<FiberInner>,
     definitions: Vec<Weak<Inner>>,
 ) -> Vec<Arc<Inner>> {
+    if definitions.is_empty() {
+        return Vec::new();
+    }
     let sink = origin.ctx.error_sink();
     let mut ending = Vec::new();
     for definition in definitions.iter().filter_map(Weak::upgrade) {

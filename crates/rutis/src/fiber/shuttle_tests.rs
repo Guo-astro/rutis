@@ -112,6 +112,7 @@
 //! `RUTIS_SHUTTLE_REPLAY=<schedule>` replays it, with the failing test's
 //! name as the filter.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool as StdBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -124,8 +125,8 @@ use tokio::sync::{mpsc, watch, Notify};
 
 use super::{
     complete_intent, join_task, mark_subtree_lineage, post_join_to, publish_subtree_closing,
-    shutdown_deadline, spawn_fiber, CloseTree, FiberInner, FiberState, FiberStatusChanged, Intent,
-    NextState, PluginId, TransitionTask, NOT_LIVE,
+    shutdown_deadline, spawn_fiber, spawn_fiber_deferred, CloseTree, FiberInner, FiberState,
+    FiberStatusChanged, Intent, NextState, PluginId, TransitionTask, NOT_LIVE,
 };
 use crate::bus::run::{Inv, SyncNext};
 use crate::bus::snapshot::EventName;
@@ -280,8 +281,7 @@ fn shuttle_concurrent_dispose_cleans_up_exactly_once() {
         };
         let record = EffectRecord::from(
             effect,
-            "model".into(),
-            crate::effect::Origin::Other,
+            crate::effect::Origin::Other(Cow::Borrowed("model")),
             Weak::new(),
         );
         let callers: Vec<_> = (0..3)
@@ -1106,8 +1106,7 @@ fn new_root(handle: tokio::runtime::Handle) -> (Arc<RootFiber>, mpsc::UnboundedR
                 Ok(())
             }
         })),
-        "model root effect".into(),
-        Origin::Other,
+        Origin::Other(Cow::Borrowed("model root effect")),
         Weak::new(),
     );
     let root = Arc::new(RootFiber {
@@ -1861,7 +1860,7 @@ fn load(world: &DepWorld, inner: &Arc<ConsumerInner>, deps: HashSet<DepQuad>) {
     if inner.closing.load(Ordering::SeqCst) {
         return;
     }
-    let generation = {
+    let _generation = {
         let mut tr = inner.transition.lock().unwrap();
         if tr.terminal_task.is_some() {
             return;
@@ -1892,7 +1891,6 @@ fn load(world: &DepWorld, inner: &Arc<ConsumerInner>, deps: HashSet<DepQuad>) {
                 Ok(())
             }
         })),
-        format!("model apply generation {generation}"),
         Origin::Apply,
         Weak::new(),
     );
@@ -4060,8 +4058,7 @@ fn shuttle_effect_record_owner_reports_each_cleanup_error_once() {
                         runs[index].fetch_add(1, Ordering::SeqCst);
                         Err(Error::msg(message))
                     })),
-                    label,
-                    crate::effect::Origin::Other,
+                    crate::effect::Origin::Other(Cow::Owned(label)),
                     Arc::downgrade(&fiber),
                 );
                 fiber.push_effect(record.clone());
@@ -4927,8 +4924,7 @@ fn new_close_node(
                 Ok(())
             }
         })),
-        "model node effect".into(),
-        Origin::Other,
+        Origin::Other(Cow::Borrowed("model node effect")),
         Weak::new(),
     );
     let node = Arc::new(CloseNode {
@@ -4993,7 +4989,6 @@ fn mount_record(
                 Ok(())
             })
         })),
-        "plugin mount: model child".into(),
         Origin::Mount,
         Weak::new(),
     )
@@ -6117,7 +6112,7 @@ fn shuttle_mount_admission_races_root_close() {
                 // the admission lock first; a child created after the close
                 // is born closed.
                 switch_point();
-                let child = spawn_fiber(
+                let (child, rx) = spawn_fiber_deferred(
                     ctx.shared(),
                     Some(&ctx),
                     Some(Arc::new(Named("mounted")) as Arc<dyn crate::DynPlugin>),
@@ -6125,6 +6120,10 @@ fn shuttle_mount_admission_races_root_close() {
                 );
                 let born_closed = !child.alive.load(Ordering::SeqCst);
                 if born_closed {
+                    assert!(
+                        rx.is_none(),
+                        "a child born closed must not receive a deferred driver channel"
+                    );
                     return MountAttempt {
                         child,
                         born_closed,
@@ -6134,8 +6133,8 @@ fn shuttle_mount_admission_races_root_close() {
                 switch_point();
                 // `Ctx::mount_fiber` → `register_mount_effect`: admission, the
                 // parent's transition, then the commit into the parent's
-                // effects and the child's mount slot.
-                match ctx.register_mount_effect(&child, || {
+                // effects and the child's mount slot, followed by `start_driver`.
+                let committed = match ctx.register_mount_effect(&child, || {
                     Effect::Disposer(Box::new(move || {
                         runs.fetch_add(1, Ordering::SeqCst);
                         Ok(())
@@ -6145,17 +6144,18 @@ fn shuttle_mount_admission_races_root_close() {
                         // Mount ownership was committed under the admission lock.
                         drop(record);
                         child.post(Intent::RefreshDeps);
-                        MountAttempt {
-                            child,
-                            born_closed,
-                            committed: true,
-                        }
+                        true
                     }
-                    Err(_) => MountAttempt {
-                        child,
-                        born_closed,
-                        committed: false,
-                    },
+                    Err(_) => false,
+                };
+                switch_point();
+                if let Some(rx) = rx {
+                    child.start_driver(rx);
+                }
+                MountAttempt {
+                    child,
+                    born_closed,
+                    committed,
                 }
             })
         };
@@ -7574,6 +7574,72 @@ fn shuttle_an_unload_cancels_and_cleans_up_before_it_disposes() {
         assert!(
             fiber.effects.lock().unwrap().is_empty(),
             "the unload left an effect record behind"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Model 28: silent `FiberStatusChanged` elision vs listener registration
+
+/// Model 28: `FiberInner::set_state` elides `FiberStatusChanged` when
+/// `EventBus::is_silent()` is true (no listeners, no mode catalog, no testing
+/// hooks) and no shuttle `status_tap` is installed. Races `ctx.on_sync` +
+/// `fiber.state()` against `FiberInner::set_state` using the production
+/// `is_silent()` check (`SeqCst` pair on `entry_count` and `Owner::lifecycle`):
+/// a caller that registers a listener and then reads the pre-transition state
+/// must never see `set_state` elide the transition's `FiberStatusChanged`.
+#[test]
+fn shuttle_silent_status_elision_races_listener_registration() {
+    explore(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime");
+        let ctx = Ctx::root_with(runtime.handle().clone());
+        let fiber = spawn_fiber(
+            ctx.shared(),
+            Some(&ctx),
+            Some(Arc::new(Named("silent-probe")) as Arc<dyn crate::DynPlugin>),
+            false,
+        );
+        // Verify production elision when bus is silent (no status_tap installed).
+        assert!(ctx.events().is_silent());
+        {
+            let mut tr = fiber.transition.lock().unwrap();
+            FiberInner::set_state(&fiber, &mut tr, FiberState::Loading);
+        }
+        assert!(
+            !fiber.has_pending_status.load(Ordering::Acquire),
+            "silent bus must elide FiberStatusChanged enqueue"
+        );
+
+        let registrar = {
+            let (ctx, fiber) = (ctx.clone(), fiber.clone());
+            thread::spawn(move || {
+                switch_point();
+                let _disp = ctx
+                    .listen::<FiberStatusChanged>()
+                    .on_sync(|_, _| Ok(None))
+                    .expect("register FiberStatusChanged listener");
+                switch_point();
+                fiber.state()
+            })
+        };
+        let transition = {
+            let fiber = fiber.clone();
+            thread::spawn(move || {
+                switch_point();
+                let mut tr = fiber.transition.lock().unwrap();
+                FiberInner::set_state(&fiber, &mut tr, FiberState::Active);
+                fiber.has_pending_status.load(Ordering::Acquire)
+            })
+        };
+
+        let observed_after_register = registrar.join().unwrap();
+        let status_queued = transition.join().unwrap();
+        assert!(
+            observed_after_register == FiberState::Active || status_queued,
+            "listener registered and observed pre-transition state {observed_after_register:?}, \
+             but set_state elided FiberStatusChanged"
         );
     });
 }

@@ -160,7 +160,7 @@ pub(crate) fn stuck_below(top: &Arc<FiberInner>) -> Vec<Stuck> {
                     .collect();
                 let mut busy = false;
                 for record in &records {
-                    let Some((origin, label)) = record.draining() else {
+                    let Some(origin) = record.draining() else {
                         continue;
                     };
                     busy = true;
@@ -177,7 +177,7 @@ pub(crate) fn stuck_below(top: &Arc<FiberInner>) -> Vec<Stuck> {
                         _ if root => continue,
                         Origin::Provide(key) => format!("still withdrawing {}", name(key)),
                         Origin::Apply => "still running the cleanup its apply returned".into(),
-                        Origin::Other => format!("still running the cleanup {label}"),
+                        Origin::Other(label) => format!("still running the cleanup {label}"),
                     };
                     push(doing);
                 }
@@ -387,7 +387,7 @@ pub(crate) struct FiberInner {
     pub shutdown_inner: Mutex<Option<Arc<TransitionTask>>>,
     /// The task running this fiber's `drive` loop (`crate::sync`'s spawn
     /// stand-in: the host runtime's, or shuttle's in a model).
-    pub driver: Mutex<Option<crate::sync::Task<()>>>,
+    pub driver: crate::sync::Mutex<Option<crate::sync::Task<()>>>,
     /// The cancellation token of the current generation: each load creates a
     /// new one, and an unload cancels it. Dispose, restart and withdrawal cancel
     /// it before queueing their intent, so a running `apply` can return through
@@ -463,6 +463,9 @@ pub(crate) struct FiberInner {
     /// The generation whose wait for missing services is watched
     /// (`waiting`): reported once per wait.
     pub waiting_watch: Mutex<Option<u64>>,
+    /// Set under `transition` whenever `status_queue` becomes non-empty;
+    /// cleared under `transition` when `flush_status` drains it.
+    has_pending_status: std::sync::atomic::AtomicBool,
     /// Where the shuttle model of the status queue sees this fiber's deliveries
     /// (`deliver_status`); nothing in a plain build. A std mutex: a delivery
     /// takes it under the admission lock, where a shuttle mutex would open a
@@ -480,6 +483,7 @@ impl Drop for FiberInner {
     /// whether the fiber exists.
     fn drop(&mut self) {
         self.owner.state.stop();
+        self.owner.mark_dropped();
     }
 }
 
@@ -563,9 +567,8 @@ impl FiberInner {
     /// was still on the stack (not already taken by `drain_effects`).
     pub(crate) fn detach_effect(&self, record: &Arc<EffectRecord>, err: Option<&Arc<ErrorKind>>) {
         let mut effects = self.effects.lock().unwrap();
-        let present = effects.iter().any(|r| Arc::ptr_eq(r, record));
-        if present {
-            effects.retain(|r| !Arc::ptr_eq(r, record));
+        if let Some(pos) = effects.iter().position(|r| Arc::ptr_eq(r, record)) {
+            effects.remove(pos);
             if effects.capacity() > 64 && effects.len() * 4 < effects.capacity() {
                 effects.shrink_to_fit();
             }
@@ -688,6 +691,27 @@ impl FiberInner {
         let token = CancellationToken::new();
         *self.token.lock().unwrap() = token.clone();
         token
+    }
+
+    /// Reuse the initial uncancelled generation-0 token on the very first load
+    /// to avoid allocating a second `CancellationToken`; allocate fresh on reloads.
+    fn acquire_generation_token(&self, current_generation: u64) -> CancellationToken {
+        if current_generation == 0 {
+            let mut slot = self.token.lock().unwrap();
+            if !slot.is_cancelled() {
+                return slot.clone();
+            }
+            let token = CancellationToken::new();
+            *slot = token.clone();
+            return token;
+        }
+        self.new_generation_token()
+    }
+
+    pub(crate) fn start_driver(self: &Arc<Self>, rx: mpsc::UnboundedReceiver<Intent>) {
+        let handle = self.ctx.handle().clone();
+        let mut slot = self.driver.lock().unwrap();
+        *slot = Some(crate::sync::spawn(&handle, drive(self.clone(), rx)));
     }
 
     /// Post an intent. Returns false if the driver has stopped; a task the
@@ -879,6 +903,18 @@ impl FiberInner {
 
     /// Under the transition lock: change the state, queue the status event in
     /// order and publish the snapshot. The lock is never held across an await.
+    #[inline]
+    fn has_status_tap(&self) -> bool {
+        #[cfg(all(test, rutis_shuttle))]
+        {
+            self.status_tap.lock().unwrap().is_some()
+        }
+        #[cfg(not(all(test, rutis_shuttle)))]
+        {
+            false
+        }
+    }
+
     fn set_state(&self, tr: &mut Trans, new: FiberState) {
         let old = tr.state;
         if old == new {
@@ -892,13 +928,16 @@ impl FiberInner {
         self.owner.publish_lifecycle(tr.generation, new);
         self.publish_live(tr);
         tr.seq += 1;
-        tr.status_queue.push(FiberStatusChanged {
-            plugin_id: self.id,
-            seq: tr.seq,
-            generation: tr.generation,
-            from: old,
-            to: new,
-        });
+        if self.has_status_tap() || !self.ctx.events().is_silent() {
+            tr.status_queue.push(FiberStatusChanged {
+                plugin_id: self.id,
+                seq: tr.seq,
+                generation: tr.generation,
+                from: old,
+                to: new,
+            });
+            self.has_pending_status.store(true, Ordering::Release);
+        }
         let _ = self.snapshot_tx.send(Snapshot {
             generation: tr.generation,
             state: new,
@@ -909,8 +948,12 @@ impl FiberInner {
     /// Outside the lock: take the queued status events and emit them in order;
     /// an emit error goes to the error sink.
     fn flush_status(&self) {
+        if !self.has_pending_status.load(Ordering::Acquire) {
+            return;
+        }
         let queue: Vec<FiberStatusChanged> = {
             let mut tr = self.transition.lock().unwrap();
+            self.has_pending_status.store(false, Ordering::Release);
             std::mem::take(&mut tr.status_queue)
         };
         for event in queue {
@@ -955,6 +998,9 @@ impl FiberInner {
         HashSet<(PluginId, u64, TypeKey, Option<ScopeId>)>,
         Vec<TypeKey>,
     ) {
+        if self.declared_injects.is_empty() {
+            return (HashSet::new(), Vec::new());
+        }
         let mut satisfied: HashSet<(PluginId, u64, TypeKey, Option<ScopeId>)> = HashSet::new();
         let mut missing: Vec<TypeKey> = Vec::new();
         // Reuse the declarations captured at registration. The index, gate,
@@ -1073,12 +1119,12 @@ impl FiberInner {
         // `register_dispose` takes (#619): a dispose registered before this
         // point stops the generation from starting (its queued Dispose
         // runs next); one registered after it cancels the new token.
-        let generation = {
+        let (generation, token) = {
             let mut tr = this.transition.lock().unwrap();
             if tr.terminal_task.is_some() {
                 return;
             }
-            let token = this.new_generation_token();
+            let token = this.acquire_generation_token(tr.generation);
             // A generation that starts while a restart (or update) waits
             // starts cancelled: the driver is stopping it before its
             // `apply` runs, so an error from it is not a failed load (#968).
@@ -1089,9 +1135,10 @@ impl FiberInner {
             tr.generation += 1;
             tr.error = None;
             Self::set_state(this, &mut tr, FiberState::Loading);
-            tr.generation
+            (tr.generation, token)
         };
         this.accesses.lock().unwrap().clear();
+        this.ctx.reset_plain_inject_cache();
         this.flush_status();
         drop(_admission);
 
@@ -1102,22 +1149,24 @@ impl FiberInner {
         // resolves, so at least one sees the other. A withdrawal that finds
         // this fiber cancels the token of this generation.
         *this.last_deps.lock().unwrap() = Some(deps.clone());
-        let (now, missing) = this.resolve_deps();
-        if !missing.is_empty() || now != deps {
-            // Not run: back to Pending, as if the first check had refused.
-            // A binding replaced in between counts too: a later withdrawal
-            // of the new one would not find this fiber in `last_deps`.
-            // A withdrawal, a replacement or a provider leaving notifies
-            // the key, so a refresh is queued (a `check` that refuses
-            // waits for the next notification, as when the first check
-            // refused); the unload clears `last_deps`, so that refresh is
-            // not skipped as unchanged.
-            Self::unload(this, NextState::Pending).await;
-            this.flush_status();
-            if !missing.is_empty() {
-                Self::watch_waiting(this);
+        if !this.declared_injects.is_empty() {
+            let (now, missing) = this.resolve_deps();
+            if !missing.is_empty() || now != deps {
+                // Not run: back to Pending, as if the first check had refused.
+                // A binding replaced in between counts too: a later withdrawal
+                // of the new one would not find this fiber in `last_deps`.
+                // A withdrawal, a replacement or a provider leaving notifies
+                // the key, so a refresh is queued (a `check` that refuses
+                // waits for the next notification, as when the first check
+                // refused); the unload clears `last_deps`, so that refresh is
+                // not skipped as unchanged.
+                Self::unload(this, NextState::Pending).await;
+                this.flush_status();
+                if !missing.is_empty() {
+                    Self::watch_waiting(this);
+                }
+                return;
             }
-            return;
         }
 
         // 当前代实例(D32):静态模式既有实例;工厂模式从当前 config 构造,
@@ -1147,7 +1196,7 @@ impl FiberInner {
         // apply:直接等待退出(D7 第③步"等 apply 退出",不中止)。
         // 预取消(dispose/restart/驱逐)使观察 token 的插件经 ctx.cancelled()
         // 协作返回;不观察则 dispose 无限等待(协作取消限制,D27)。
-        let ctx = this.ctx.for_generation(generation);
+        let ctx = this.ctx.for_generation_with_token(generation, token);
         #[cfg(feature = "observability")]
         let apply_sample = ctx.shared().metrics().map(|metrics| {
             metrics.start(OperationId::FiberLifecycle, Phase::Apply, SITE_FIBER_APPLY)
@@ -1161,13 +1210,14 @@ impl FiberInner {
         }
         match result {
             Ok(effect) => {
-                let record = EffectRecord::from(
-                    effect,
-                    format!("plugin apply: {}", this.name),
-                    crate::effect::Origin::Apply,
-                    Arc::downgrade(this),
-                );
-                this.push_effect(record);
+                if !matches!(effect, Effect::Done) {
+                    let record = EffectRecord::from(
+                        effect,
+                        crate::effect::Origin::Apply,
+                        Arc::downgrade(this),
+                    );
+                    this.push_effect(record);
+                }
                 if this.closing.load(Ordering::SeqCst) {
                     Self::unload(this, NextState::Disposed).await;
                     return;
@@ -1176,9 +1226,11 @@ impl FiberInner {
                 // 加载直接完成进 ACTIVE):装载窗口内依赖集若已整体翻新且无缺失,
                 // 就地采纳新三元组集——排队的重查意图将看到"未变化"而跳过,
                 // 不触发换代重载。仍有缺失则不采纳,按原语义卸载(惯性锁 1)。
-                let (fresh, missing) = this.resolve_deps();
-                if missing.is_empty() {
-                    *this.last_deps.lock().unwrap() = Some(fresh);
+                if !this.declared_injects.is_empty() {
+                    let (fresh, missing) = this.resolve_deps();
+                    if missing.is_empty() {
+                        *this.last_deps.lock().unwrap() = Some(fresh);
+                    }
                 }
                 {
                     let mut tr = this.transition.lock().unwrap();
@@ -1186,13 +1238,14 @@ impl FiberInner {
                     Self::set_state(this, &mut tr, FiberState::Active);
                 }
                 // 通知本 fiber 提供的服务键:后到消费者激活
-                let provided: Vec<TypeKey> = this
-                    .provided
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(k, _)| k.clone())
-                    .collect();
+                let provided: Vec<TypeKey> = {
+                    let guard = this.provided.lock().unwrap();
+                    if guard.is_empty() {
+                        Vec::new()
+                    } else {
+                        guard.iter().map(|(k, _)| k.clone()).collect()
+                    }
+                };
                 for key in provided {
                     shared.registry.notify_key_changed(&key);
                 }
@@ -1313,17 +1366,23 @@ impl FiberInner {
     /// effect); here they run one after another across effects too, so the
     /// completion order is fixed and errors aggregate predictably.
     async fn drain_effects(this: &Arc<Self>) -> Vec<Arc<ErrorKind>> {
-        let handle = this.ctx.handle().clone();
         // The copies of the plugin definitions this generation made end
         // first, and are waited for: they may use what the cleanups below
         // close (design-plugin-values R6).
         let definitions = std::mem::take(&mut *this.definitions.lock().unwrap());
-        let definitions = crate::definition::end_all(this, definitions).await;
+        let definitions = if definitions.is_empty() {
+            Vec::new()
+        } else {
+            crate::definition::end_all(this, definitions).await
+        };
         let effects: Vec<Arc<EffectRecord>> = std::mem::take(&mut *this.effects.lock().unwrap());
         let mut errors: Vec<Arc<ErrorKind>> = Vec::new();
-        for record in effects.into_iter().rev() {
-            if let Err(e) = record.drain(&handle).await {
-                errors.push(e);
+        if !effects.is_empty() {
+            let handle = this.ctx.handle().clone();
+            for record in effects.into_iter().rev() {
+                if let Err(e) = record.drain(&handle).await {
+                    errors.push(e);
+                }
             }
         }
         // 已自摘记录的寄存错误并入(0.2.1):fiber 级观察等价于记录留在
@@ -1331,7 +1390,9 @@ impl FiberInner {
         errors.extend(std::mem::take(&mut *this.drained_errors.lock().unwrap()));
         *this.last_deps.lock().unwrap() = None;
         this.provided.lock().unwrap().clear();
-        crate::definition::ended(definitions);
+        if !definitions.is_empty() {
+            crate::definition::ended(definitions);
+        }
         errors
     }
 
@@ -1665,9 +1726,11 @@ fn complete_task(this: &Arc<FiberInner>, task: Arc<TransitionTask>) {
 /// 3. remove it, and dead entries, from the parent's children.
 async fn release_transient(this: &Arc<FiberInner>) {
     let shared = this.ctx.shared().clone();
-    shared
-        .registry
-        .unregister_injects(this, &this.declared_injects);
+    if !this.declared_injects.is_empty() {
+        shared
+            .registry
+            .unregister_injects(this, &this.declared_injects);
+    }
     let record = this.mount.lock().unwrap().take();
     if let Some(record) = record {
         let handle = this.ctx.handle().clone();
@@ -1698,17 +1761,34 @@ pub(crate) fn spawn_fiber(
     plugin: Option<Arc<dyn DynPlugin>>,
     is_root: bool,
 ) -> Arc<FiberInner> {
+    let (this, rx) = spawn_fiber_inner(shared, parent_ctx, plugin, None, None, is_root);
+    if let Some(rx) = rx {
+        this.start_driver(rx);
+    }
+    this
+}
+
+/// Spawn a fiber without immediately starting its driver task so `mount_fiber`
+/// can commit the mount effect and enqueue `Intent::RefreshDeps` before the
+/// first poll of `drive`, eliminating an empty-channel park/wake round-trip.
+pub(crate) fn spawn_fiber_deferred(
+    shared: &Arc<Shared>,
+    parent_ctx: Option<&Ctx>,
+    plugin: Option<Arc<dyn DynPlugin>>,
+    is_root: bool,
+) -> (Arc<FiberInner>, Option<mpsc::UnboundedReceiver<Intent>>) {
     spawn_fiber_inner(shared, parent_ctx, plugin, None, None, is_root)
 }
 
-/// Spawn a fiber in factory mode (used by `Ctx::plugin_with`).
-pub(crate) fn spawn_factory_fiber<F, C>(
+/// Spawn a fiber in factory mode without immediately starting its driver task
+/// (used by `Ctx::plugin_with`).
+pub(crate) fn spawn_factory_fiber_deferred<F, C>(
     shared: &Arc<Shared>,
     parent_ctx: Option<&Ctx>,
     factory: F,
     config: C,
     is_root: bool,
-) -> Arc<FiberInner>
+) -> (Arc<FiberInner>, Option<mpsc::UnboundedReceiver<Intent>>)
 where
     F: PluginFactory<C>,
     C: Send + Sync + 'static,
@@ -1730,12 +1810,12 @@ fn spawn_fiber_inner(
     factory: Option<Arc<dyn ErasedFactory>>,
     config: Option<Arc<dyn Any + Send + Sync>>,
     is_root: bool,
-) -> Arc<FiberInner> {
+) -> (Arc<FiberInner>, Option<mpsc::UnboundedReceiver<Intent>>) {
     let is_closed = || {
         !is_root
             && (shared.closing.load(Ordering::SeqCst)
                 || parent_ctx
-                    .is_none_or(|p| p.subtree_closing() || p.weak_fiber().upgrade().is_none()))
+                    .is_none_or(|p| p.subtree_closing() || p.weak_fiber().strong_count() == 0))
     };
     let known_closed = is_closed();
     // Capture user metadata before taking the root admission lock.
@@ -1798,6 +1878,35 @@ fn spawn_fiber_inner(
     };
     let parent_fiber = parent_ctx.map(|p| p.weak_fiber());
 
+    let plain_injects = parent_ctx.and_then(|parent| {
+        if closed || parent.has_isolate() {
+            return None;
+        }
+        let mut tids: Vec<TypeId> = Vec::new();
+        if let Some(parent_slots) = parent.plain_injects() {
+            tids.extend(parent_slots.iter().map(|s| s.type_id));
+        }
+        for key in &declared_injects {
+            if let Some(tid) = key.plain_type_id() {
+                if !tids.contains(&tid) {
+                    tids.push(tid);
+                }
+            }
+        }
+        if tids.is_empty() {
+            None
+        } else {
+            let slots: Vec<crate::ctx::PlainInjectSlot> = tids
+                .into_iter()
+                .map(|type_id| crate::ctx::PlainInjectSlot {
+                    type_id,
+                    recorded_binding: std::sync::atomic::AtomicU64::new(0),
+                })
+                .collect();
+            Some(Arc::from(slots))
+        }
+    });
+
     let owner = Arc::new(Owner::new(!closed, closed, initial_live, initial));
     let this = Arc::new_cyclic(|weak: &Weak<FiberInner>| {
         let ctx = match parent_ctx {
@@ -1807,6 +1916,7 @@ fn spawn_fiber_inner(
                 weak.clone(),
                 owner.clone(),
                 None,
+                plain_injects.clone(),
                 instance,
                 id,
                 closing.clone(),
@@ -1864,9 +1974,10 @@ fn spawn_fiber_inner(
             row: std::sync::OnceLock::new(),
             code_generation: std::sync::atomic::AtomicU64::new(0),
             waiting_watch: Mutex::new(None),
+            has_pending_status: std::sync::atomic::AtomicBool::new(false),
             shutdown_task: Mutex::new(None),
             shutdown_inner: Mutex::new(None),
-            driver: Mutex::new(None),
+            driver: crate::sync::Mutex::new(None),
             #[cfg(all(test, rutis_shuttle))]
             status_tap: std::sync::Mutex::new(None),
         }
@@ -1886,10 +1997,9 @@ fn spawn_fiber_inner(
                 shared.registry.register_inject(key.clone(), &this);
             }
         }
-        let driver = crate::sync::spawn(&shared.handle, drive(this.clone(), rx));
-        *this.driver.lock().unwrap() = Some(driver);
+        return (this, Some(rx));
     }
-    this
+    (this, None)
 }
 
 /// A handle to a fiber, returned on registration. Awaiting it
@@ -2143,7 +2253,7 @@ impl FiberView {
         Box::pin(async move { join_task(&task).await })
     }
 
-    fn register_unconditional_dispose(&self) -> Arc<TransitionTask> {
+    pub(crate) fn register_unconditional_dispose(&self) -> Arc<TransitionTask> {
         match self.register_dispose(|_| Ok(())) {
             Ok(task) => task,
             Err(_) => unreachable!("an unconditional dispose is always registered"),

@@ -27,8 +27,12 @@
 //! - a fiber's `transition` and `effects` (`fiber.rs`): the registration/close
 //!   path nests them (admission → transition → effects), and both sides touch
 //!   the flight count.
-//! - the event bus's `transcoder` (`bus.rs`), the kernel's only `RwLock`; an
-//!   emit reads it from a task a model drives, so it takes the same seam.
+//! - the event bus's `transcoder` (`bus.rs`): an emit reads it from a task a
+//!   model drives, so it takes the same seam.
+//! - the service registry's `bindings` (`registry.rs`): a leaf `RwLock` below
+//!   `admission` and `transition` whose read critical sections touch shuttle
+//!   atomics (`Owner::is_active_alive`), so it uses shuttle's `RwLock` to yield
+//!   to the scheduler instead of blocking the OS thread.
 //!
 //! The kernel's other `Mutex`es (`children`, a fiber's slots, the bus state)
 //! keep std's: no two interleaved paths take them across a shuttle switch

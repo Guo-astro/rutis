@@ -254,6 +254,8 @@ impl EventFlights {
 /// rather than whichever line a 16-byte-aligned `Arc` header left them in.
 /// The object is 64 bytes either way; the alignment costs one 64-byte block
 /// per fiber.
+const DROPPED_CODE: u64 = 7;
+
 #[inline]
 fn encode_state(state: FiberState) -> u64 {
     match state {
@@ -273,7 +275,7 @@ fn decode_state(code: u64) -> FiberState {
         1 => FiberState::Loading,
         2 => FiberState::Active,
         3 => FiberState::Failed,
-        4 => FiberState::Disposed,
+        4 | DROPPED_CODE => FiberState::Disposed,
         _ => FiberState::Unloading,
     }
 }
@@ -311,18 +313,28 @@ impl Owner {
     #[inline]
     pub fn publish_lifecycle(&self, generation: u64, state: FiberState) {
         self.lifecycle
-            .store(pack_lifecycle(generation, state), Ordering::Release);
+            .store(pack_lifecycle(generation, state), Ordering::SeqCst);
     }
 
     #[inline]
     pub fn lifecycle(&self) -> (u64, FiberState) {
-        let word = self.lifecycle.load(Ordering::Acquire);
+        let word = self.lifecycle.load(Ordering::SeqCst);
         (word >> 3, decode_state(word & 0x7))
     }
 
     #[inline]
     pub fn fiber_state(&self) -> FiberState {
-        decode_state(self.lifecycle.load(Ordering::Acquire) & 0x7)
+        decode_state(self.lifecycle.load(Ordering::SeqCst) & 0x7)
+    }
+
+    #[inline]
+    pub fn is_active_alive(&self) -> bool {
+        self.lifecycle.load(Ordering::Acquire) & 0x7 == 2
+    }
+
+    #[inline]
+    pub fn mark_dropped(&self) {
+        self.lifecycle.store(DROPPED_CODE, Ordering::Release);
     }
 
     pub fn begin_event(&self) {

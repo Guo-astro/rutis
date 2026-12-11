@@ -326,7 +326,7 @@ impl EventBus {
         // (fixed lock order: `catalog` -> `warned`) so concurrent swaps stay
         // consistent and readers never see a new epoch before `warned` resets.
         self.core.warned.lock().unwrap().reset(epoch);
-        self.core.has_catalog.store(non_empty, Ordering::Release);
+        self.core.has_catalog.store(non_empty, Ordering::SeqCst);
         drop(slot);
         Ok(())
     }
@@ -402,17 +402,32 @@ impl EventBus {
     fn invalidate_snapshot(&self, state: &BusState) {
         self.core
             .entry_count
-            .store(state.table.total_entries(), Ordering::Release);
+            .store(state.table.total_entries(), Ordering::SeqCst);
         if self.core.snapshot_valid.swap(false, Ordering::AcqRel) {
             *self.core.snapshot.write().unwrap() = None;
         }
+    }
+
+    /// True when no listeners, mode-catalog rules, or testing hooks exist.
+    ///
+    /// Uses `SeqCst` loads paired with `SeqCst` stores in
+    /// `invalidate_snapshot`, `set_event_mode_catalog`,
+    /// `on_selected_for_testing`, and `Owner::publish_lifecycle`/`lifecycle`
+    /// so no thread can register a listener, observe a pre-transition fiber
+    /// state, and miss the transition's `FiberStatusChanged` via StoreLoad
+    /// reordering.
+    #[inline]
+    pub(crate) fn is_silent(&self) -> bool {
+        !self.has_testing_hooks()
+            && !self.core.has_catalog.load(Ordering::SeqCst)
+            && self.core.entry_count.load(Ordering::SeqCst) == 0
     }
 
     #[inline]
     fn has_testing_hooks(&self) -> bool {
         #[cfg(feature = "testing")]
         {
-            self.core.has_selected_hooks.load(Ordering::Acquire)
+            self.core.has_selected_hooks.load(Ordering::SeqCst)
         }
         #[cfg(not(feature = "testing"))]
         {
@@ -629,9 +644,8 @@ impl EventBus {
         let watcher: Watcher = Arc::new(watcher);
         let mut snapshot = Vec::new();
         let out = &mut snapshot;
-        let disposer = owner.register_internal_effect_named(
-            "event table watcher".into(),
-            move |_, _, _| {
+        let disposer =
+            owner.register_internal_effect_named("event table watcher", move |_, _, _| {
                 let mut state = bus.core.state.lock().unwrap();
                 *out = state
                     .table
@@ -652,8 +666,7 @@ impl EventBus {
                         .retain(|(watcher, _)| *watcher != id);
                     Ok(())
                 })))
-            },
-        )?;
+            })?;
         Ok((snapshot, disposer))
     }
 
@@ -884,7 +897,7 @@ impl EventBus {
             .unwrap()
             .selected
             .push(Arc::new(hook));
-        self.core.has_selected_hooks.store(true, Ordering::Release);
+        self.core.has_selected_hooks.store(true, Ordering::SeqCst);
     }
 
     /// Begin a call of `entry` in a dispatch (§5.1 step 3): `false` skips it,
