@@ -34,12 +34,15 @@
 //! The property covers what a dispatch does; the table itself is covered by
 //! `tests/listener_table_model.rs`.
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
 
+use super::inline_future::{InlineSlot, ReusableSlot, SlabPoll, SlotPoll, SlotSlab};
 use super::run::{self, AsyncNext, ErasedSyncTerminal, ErasedTerminal, Inv, SyncNext};
 use super::snapshot::EventName;
 use super::{Body, EventBus, Opts};
@@ -565,26 +568,91 @@ impl ErasedSync for Probe {
 }
 
 impl ErasedAsync for Probe {
-    fn call<'a>(
+    fn start_in_slot<'a>(
         &'a self,
         _ctx: &'a Ctx,
         _inv: &'a Inv<'a>,
         next: Option<AsyncNext>,
-    ) -> crate::BoxFuture<'a, Result<Option<Value>, Error>> {
+        cx: &mut Context<'_>,
+        slot: Pin<&mut InlineSlot<'a, Result<Option<Value>, Error>>>,
+    ) -> Poll<Result<Option<Value>, Error>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let outcome = self.outcome;
         let action = self.action;
         let tag = self.tag.clone();
-        Box::pin(async move {
-            match (action, next) {
-                (Action::Next, Some(next)) => next.invoke().await,
-                (Action::NextThenOwn, Some(next)) => {
-                    let _ = next.invoke().await;
-                    outcome_value(outcome, &tag)
+        slot.start(cx, async move {
+            let res = CatchUnwind::new(async move {
+                match (action, next) {
+                    (Action::Next, Some(next)) => next.invoke().await,
+                    (Action::NextThenOwn, Some(next)) => {
+                        let _ = next.invoke().await;
+                        outcome_value(outcome, &tag)
+                    }
+                    _ => outcome_value(outcome, &tag),
                 }
-                _ => outcome_value(outcome, &tag),
-            }
+            })
+            .await;
+            res.unwrap_or_else(|p| Err(panic_error(p)))
         })
+    }
+
+    fn start_in_heap(
+        &self,
+        _ctx: &Ctx,
+        _inv: &Inv<'_>,
+        next: Option<AsyncNext>,
+        cx: &mut Context<'_>,
+        slot: &mut ReusableSlot,
+    ) -> SlotPoll<Result<Option<Value>, Error>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let outcome = self.outcome;
+        let action = self.action;
+        let tag = self.tag.clone();
+        slot.start(cx, async move {
+            let res = CatchUnwind::new(async move {
+                match (action, next) {
+                    (Action::Next, Some(next)) => next.invoke().await,
+                    (Action::NextThenOwn, Some(next)) => {
+                        let _ = next.invoke().await;
+                        outcome_value(outcome, &tag)
+                    }
+                    _ => outcome_value(outcome, &tag),
+                }
+            })
+            .await;
+            res.unwrap_or_else(|p| Err(panic_error(p)))
+        })
+    }
+
+    unsafe fn start_in_slab(
+        &self,
+        _ctx: &Ctx,
+        _inv: &Inv<'_>,
+        next: Option<AsyncNext>,
+        cx: &mut Context<'_>,
+        slab: &SlotSlab,
+        index: usize,
+    ) -> SlabPoll<Result<Option<Value>, Error>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let outcome = self.outcome;
+        let action = self.action;
+        let tag = self.tag.clone();
+        unsafe {
+            slab.start_at(index, cx, async move {
+                let res = CatchUnwind::new(async move {
+                    match (action, next) {
+                        (Action::Next, Some(next)) => next.invoke().await,
+                        (Action::NextThenOwn, Some(next)) => {
+                            let _ = next.invoke().await;
+                            outcome_value(outcome, &tag)
+                        }
+                        _ => outcome_value(outcome, &tag),
+                    }
+                })
+                .await;
+                res.unwrap_or_else(|p| Err(panic_error(p)))
+            })
+        }
     }
 }
 
@@ -635,18 +703,41 @@ struct AsyncTerminal {
 }
 
 impl ErasedTerminal for AsyncTerminal {
-    fn call<'a>(&'a self, _inv: &'a Inv<'a>) -> crate::BoxFuture<'a, Result<Option<Value>, Error>> {
+    fn start_in_slot<'a>(
+        &'a self,
+        _inv: &'a Inv<'a>,
+        cx: &mut Context<'_>,
+        slot: Pin<&mut InlineSlot<'a, Result<Option<Value>, Error>>>,
+    ) -> Poll<Result<Option<Value>, Error>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let outcome = self.outcome;
         let tag = self.tag.clone();
-        Box::pin(async move {
-            // As `FnTerminal`: a panic in the terminal is the dispatch's
-            // error, not a panic of the caller.
+        slot.start(cx, async move {
             match CatchUnwind::new(async move { outcome_value(outcome, &tag) }).await {
                 Ok(result) => result,
                 Err(panic) => Err(panic_error(panic)),
             }
         })
+    }
+
+    unsafe fn start_in_slab(
+        &self,
+        _inv: &Inv<'_>,
+        cx: &mut Context<'_>,
+        slab: &SlotSlab,
+        index: usize,
+    ) -> SlabPoll<Result<Option<Value>, Error>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let outcome = self.outcome;
+        let tag = self.tag.clone();
+        unsafe {
+            slab.start_at(index, cx, async move {
+                match CatchUnwind::new(async move { outcome_value(outcome, &tag) }).await {
+                    Ok(result) => result,
+                    Err(panic) => Err(panic_error(panic)),
+                }
+            })
+        }
     }
 }
 

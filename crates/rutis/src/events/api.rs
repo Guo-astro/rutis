@@ -2,14 +2,20 @@
 //! The plugin-facing event API: listeners are closures, and the five modes
 //! are methods on [`Ctx`] named as in every other language.
 
+use std::cell::UnsafeCell;
 use std::future::{Future, IntoFuture};
 use std::marker::PhantomData;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use super::wire::{Payload, Value};
 use super::{
     into_typed, typed_arc, ErasedAsync, ErasedSync, Event, EventOptions, ListenerInfo, Mode,
 };
+use crate::bus::inline_future::{InlineSlot, ReusableSlot, SlabPoll, SlotPoll, SlotSlab};
 use crate::bus::run::{
     AsyncNext, ErasedSyncTerminal, ErasedTerminal, FilterSpec, Inv, Keep, NoTerminal, SyncNext,
 };
@@ -115,7 +121,7 @@ impl<E: Event> Call<E> {
             }
             .into());
         }
-        next.invoke_typed::<E::Value>().await
+        next.run_typed::<E::Value>().await
     }
 }
 
@@ -165,31 +171,158 @@ impl<E: Event> SyncCall<'_, E> {
     }
 }
 
+/// Zero-overhead `#[repr(transparent)]` wrapper around a typed listener's
+/// future: first poll runs inside the caller's single `catch_unwind`; any
+/// subsequent polls after `Pending` go through this `Future::poll` impl.
+#[repr(transparent)]
+struct CatchListenerFut<Fut, E: Event> {
+    fut: Fut,
+    _event: PhantomData<fn() -> E>,
+}
+
+impl<Fut, E> CatchListenerFut<Fut, E>
+where
+    E: Event,
+{
+    #[inline]
+    fn wrap(fut: Fut) -> Self {
+        Self {
+            fut,
+            _event: PhantomData,
+        }
+    }
+
+    #[inline]
+    fn project(&mut self) -> &mut Fut {
+        &mut self.fut
+    }
+}
+
+impl<Fut, E> Future for CatchListenerFut<Fut, E>
+where
+    E: Event,
+    Fut: Future<Output = Result<Option<E::Value>, Error>>,
+{
+    type Output = Result<Option<Value>, Error>;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `fut` is structurally pinned inside `CatchListenerFut`.
+        let fut = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
+        match catch_unwind(AssertUnwindSafe(|| fut.poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(Ok(opt))) => Poll::Ready(Ok(opt.map(Value::new))),
+            Ok(Poll::Ready(Err(err))) => Poll::Ready(Err(err)),
+            Err(panic) => Poll::Ready(Err(panic_error(panic))),
+        }
+    }
+}
+
+#[inline]
+fn map_listener_output<E: Event>(
+    res: Result<Option<E::Value>, Error>,
+) -> Result<Option<Value>, Error> {
+    res.map(|opt| opt.map(Value::new))
+}
+
 /// Runs an owned-`Call` listener: the call owns its `next`, which runs
 /// the rest of the waterfall when the listener asks for it.
 pub(crate) struct OwnedAsync<L, E>(pub L, pub PhantomData<fn(E) -> E>);
 
 impl<E: Event, L: Listener<E>> ErasedAsync for OwnedAsync<L, E> {
-    fn call<'a>(
+    #[inline]
+    fn start_in_slot<'a>(
         &'a self,
         ctx: &'a Ctx,
         inv: &'a Inv<'a>,
         next: Option<AsyncNext>,
-    ) -> BoxFuture<'a, Result<Option<Value>, Error>> {
-        Box::pin(async move {
-            let event = typed_arc::<E>(inv)?;
-            // When this call ends (returns, fails, panics or is dropped),
-            // its `next` is `Ended`.
-            let _ended = next.as_ref().map(AsyncNext::end_on_drop);
-            let call = Call {
-                mode: inv.mode,
-                name: inv.name.clone(),
-                ctx: ctx.clone(),
-                next,
-                _event: PhantomData,
-            };
-            Ok((self.0)(event, call).await?.map(Value::new))
-        })
+        cx: &mut Context<'_>,
+        slot: Pin<&mut InlineSlot<'a, Result<Option<Value>, Error>>>,
+    ) -> Poll<Result<Option<Value>, Error>> {
+        let event = match typed_arc::<E>(inv) {
+            Ok(event) => event,
+            Err(err) => return Poll::Ready(Err(err)),
+        };
+        let call = Call {
+            mode: inv.mode,
+            name: inv.name.clone(),
+            ctx: ctx.clone(),
+            next,
+            _event: PhantomData,
+        };
+        slot.start_catching(
+            cx,
+            || (self.0)(event, call),
+            CatchListenerFut::<L::Fut, E>::wrap,
+            CatchListenerFut::<L::Fut, E>::project,
+            map_listener_output::<E>,
+            |panic| Err(panic_error(panic)),
+        )
+    }
+
+    #[inline]
+    fn start_in_heap(
+        &self,
+        ctx: &Ctx,
+        inv: &Inv<'_>,
+        next: Option<AsyncNext>,
+        cx: &mut Context<'_>,
+        slot: &mut ReusableSlot,
+    ) -> SlotPoll<Result<Option<Value>, Error>> {
+        let event = match typed_arc::<E>(inv) {
+            Ok(event) => event,
+            Err(err) => return SlotPoll::Done(Err(err)),
+        };
+        let call = Call {
+            mode: inv.mode,
+            name: inv.name.clone(),
+            ctx: ctx.clone(),
+            next,
+            _event: PhantomData,
+        };
+        slot.start_catching(
+            cx,
+            || (self.0)(event, call),
+            CatchListenerFut::<L::Fut, E>::wrap,
+            CatchListenerFut::<L::Fut, E>::project,
+            map_listener_output::<E>,
+            |panic| Err(panic_error(panic)),
+        )
+    }
+
+    #[inline]
+    unsafe fn start_in_slab(
+        &self,
+        ctx: &Ctx,
+        inv: &Inv<'_>,
+        next: Option<AsyncNext>,
+        cx: &mut Context<'_>,
+        slab: &SlotSlab,
+        index: usize,
+    ) -> SlabPoll<Result<Option<Value>, Error>> {
+        let event = match typed_arc::<E>(inv) {
+            Ok(event) => event,
+            Err(err) => return SlabPoll::Done(Err(err)),
+        };
+        let call = Call {
+            mode: inv.mode,
+            name: inv.name.clone(),
+            ctx: ctx.clone(),
+            next,
+            _event: PhantomData,
+        };
+        // SAFETY: forwarded from caller's contract on `(slab, index)`.
+        unsafe {
+            slab.start_at_catching(
+                index,
+                cx,
+                || (self.0)(event, call),
+                CatchListenerFut::<L::Fut, E>::wrap,
+                CatchListenerFut::<L::Fut, E>::project,
+                map_listener_output::<E>,
+                |panic| Err(panic_error(panic)),
+            )
+        }
     }
 }
 
@@ -353,28 +486,32 @@ fn site_id(_: &Ctx, _: &'static std::panic::Location<'static>) -> u32 {
     0
 }
 
-fn name_of<E: Event>(event: &E, named: Option<&Arc<str>>) -> Result<EventName, Error> {
+fn name_of<E: Event>(event: &E, named: Option<&EventName>) -> Result<EventName, Error> {
     if let Some(name) = named {
-        return Ok(EventName::Dynamic(name.clone()));
+        return Ok(name.clone());
     }
     let name = event.name();
     if name.is_empty() {
-        return EventKey::<E>::of().checked_name().map(EventName::Dynamic);
+        return EventKey::<E>::of().checked_name().map(EventName::from);
     }
     if name.as_ptr() == E::NAME.as_ptr() && name.len() == E::NAME.len() {
         return Ok(EventName::Static(E::NAME));
     }
-    Ok(EventName::Dynamic(Arc::from(name)))
+    Ok(EventName::from(Arc::<str>::from(name)))
 }
 
+#[inline]
 fn typed_value<V: serde::Serialize + serde::de::DeserializeOwned + Send + 'static>(
     ctx: &Ctx,
     value: Option<Value>,
 ) -> Result<Option<V>, Error> {
-    let bus = ctx.events();
-    value
-        .map(|value| value.into_typed::<V>(&*bus.transcoder()))
-        .transpose()
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value.try_into_same::<V>() {
+        Ok(typed) => Ok(Some(typed)),
+        Err(value) => value.into_typed::<V>(&*ctx.events().transcoder()).map(Some),
+    }
 }
 
 /// Where a dispatch goes: the context it is emitted from, and its filter.
@@ -383,7 +520,7 @@ struct Target<'c> {
     ctx: &'c Ctx,
     keep: Option<Arc<Keep>>,
     /// Dispatch under this name instead of the event's (`CtxInternal::named`).
-    named: Option<Arc<str>>,
+    named: Option<EventName>,
 }
 
 impl<'c> Target<'c> {
@@ -402,26 +539,32 @@ impl<'c> Target<'c> {
     }
 
     fn parallel<E: Event>(&self, event: Arc<E>) -> BoxFuture<'c, Result<(), Error>> {
+        let ctx = self.ctx;
+        let opts = self.opts();
         match name_of(&*event, self.named.as_ref()) {
-            Ok(name) => {
-                self.ctx
-                    .events()
-                    .parallel_erased(self.ctx, name, Payload::new(event), self.opts())
-            }
+            Ok(name) => Box::pin(async move {
+                ctx.events()
+                    .parallel_async(ctx, name, Payload::new(event), opts)
+                    .await
+            }),
             Err(error) => Box::pin(std::future::ready(Err(error))),
         }
     }
 
     fn serial<E: Event>(&self, event: Arc<E>) -> BoxFuture<'c, Result<Option<E::Value>, Error>> {
         let ctx = self.ctx;
+        let opts = self.opts();
         let name = match name_of(&*event, self.named.as_ref()) {
             Ok(name) => name,
             Err(error) => return Box::pin(std::future::ready(Err(error))),
         };
-        let run = ctx
-            .events()
-            .serial_erased(ctx, name, Payload::new(event), self.opts());
-        Box::pin(async move { typed_value(ctx, run.await?) })
+        Box::pin(async move {
+            let out = ctx
+                .events()
+                .serial_async(ctx, name, Payload::new(event), opts)
+                .await?;
+            typed_value(ctx, out)
+        })
     }
 
     fn bail<E: Event>(&self, event: Arc<E>) -> Result<Option<E::Value>, Error> {
@@ -477,7 +620,7 @@ impl<'c> Filtered<'c> {
             target: Target {
                 ctx,
                 keep: None,
-                named: Some(name),
+                named: Some(EventName::from(name)),
             },
         }
     }
@@ -541,10 +684,7 @@ impl<'c, E: Event> Waterfall<'c, E> {
         F: FnOnce(Arc<E>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<Option<E::Value>, Error>> + Send + 'static,
     {
-        self.terminal = Some(Box::new(FnTerminal::<E, F>(
-            Mutex::new(Some(terminal)),
-            PhantomData,
-        )));
+        self.terminal = Some(Box::new(FnTerminal::<E, F>::new(terminal)));
         self
     }
 
@@ -604,14 +744,41 @@ impl<'c, E: Event> IntoFuture for Waterfall<'c, E> {
             };
             let out = ctx
                 .events()
-                .waterfall_erased(ctx, name, payload, terminal, target.opts())
+                .waterfall_async(ctx, name, payload, terminal, target.opts())
                 .await?;
             typed_value(ctx, out)
         })
     }
 }
 
-struct FnTerminal<E, F>(Mutex<Option<F>>, PhantomData<fn(E) -> E>);
+struct FnTerminal<E, F> {
+    taken: AtomicBool,
+    func: UnsafeCell<Option<F>>,
+    _event: PhantomData<fn(E) -> E>,
+}
+
+// SAFETY: `taken.swap(true, Acquire)` guarantees exclusive access to `func` at most once.
+unsafe impl<E, F: Send> Sync for FnTerminal<E, F> {}
+
+impl<E, F> FnTerminal<E, F> {
+    #[inline]
+    fn new(func: F) -> Self {
+        Self {
+            taken: AtomicBool::new(false),
+            func: UnsafeCell::new(Some(func)),
+            _event: PhantomData,
+        }
+    }
+
+    #[inline]
+    fn take(&self) -> Option<F> {
+        if self.taken.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: first caller to flip `taken` from false to true owns `func`.
+        unsafe { (*self.func.get()).take() }
+    }
+}
 
 impl<E, F, Fut> ErasedTerminal for FnTerminal<E, F>
 where
@@ -619,18 +786,57 @@ where
     F: FnOnce(Arc<E>) -> Fut + Send + 'static,
     Fut: Future<Output = Result<Option<E::Value>, Error>> + Send + 'static,
 {
-    fn call<'a>(&'a self, inv: &'a Inv<'a>) -> BoxFuture<'a, Result<Option<Value>, Error>> {
-        let terminal = self.0.lock().unwrap().take();
-        Box::pin(async move {
-            let Some(terminal) = terminal else {
-                return Ok(None);
-            };
-            let event = typed_arc::<E>(inv)?;
-            let out = super::CatchUnwind::new(terminal(event))
-                .await
-                .unwrap_or_else(|panic| Err(panic_error(panic)))?;
-            Ok(out.map(Value::new))
-        })
+    #[inline]
+    fn start_in_slot<'a>(
+        &'a self,
+        inv: &'a Inv<'a>,
+        cx: &mut Context<'_>,
+        slot: Pin<&mut InlineSlot<'a, Result<Option<Value>, Error>>>,
+    ) -> Poll<Result<Option<Value>, Error>> {
+        let Some(terminal) = self.take() else {
+            return Poll::Ready(Ok(None));
+        };
+        let event = match typed_arc::<E>(inv) {
+            Ok(event) => event,
+            Err(err) => return Poll::Ready(Err(err)),
+        };
+        slot.start_catching(
+            cx,
+            || terminal(event),
+            CatchListenerFut::<Fut, E>::wrap,
+            CatchListenerFut::<Fut, E>::project,
+            map_listener_output::<E>,
+            |panic| Err(panic_error(panic)),
+        )
+    }
+
+    #[inline]
+    unsafe fn start_in_slab(
+        &self,
+        inv: &Inv<'_>,
+        cx: &mut Context<'_>,
+        slab: &SlotSlab,
+        index: usize,
+    ) -> SlabPoll<Result<Option<Value>, Error>> {
+        let Some(terminal) = self.take() else {
+            return SlabPoll::Done(Ok(None));
+        };
+        let event = match typed_arc::<E>(inv) {
+            Ok(event) => event,
+            Err(err) => return SlabPoll::Done(Err(err)),
+        };
+        // SAFETY: forwarded from caller's contract on `(slab, index)`.
+        unsafe {
+            slab.start_at_catching(
+                index,
+                cx,
+                || terminal(event),
+                CatchListenerFut::<Fut, E>::wrap,
+                CatchListenerFut::<Fut, E>::project,
+                map_listener_output::<E>,
+                |panic| Err(panic_error(panic)),
+            )
+        }
     }
 }
 

@@ -469,6 +469,51 @@ impl Drop for CallSample<'_> {
     }
 }
 
+/// Owned counterpart of [`CallSample`] for listener futures spawned onto
+/// detached tasks (`parallel` / `emit` pending path).
+pub(crate) struct OwnedCallSample {
+    metrics: Arc<Metrics>,
+    operation: OperationId,
+    phase: Phase,
+    site: CodeSiteId,
+    started: Instant,
+    active_listener: bool,
+}
+
+impl OwnedCallSample {
+    pub(crate) fn start_listener(metrics: Arc<Metrics>, site: CodeSiteId) -> Self {
+        metrics.active_listeners.fetch_add(1, Ordering::Relaxed);
+        Self {
+            metrics,
+            operation: OperationId::EventDispatch,
+            phase: Phase::Listener,
+            site,
+            started: Instant::now(),
+            active_listener: true,
+        }
+    }
+
+    pub(crate) fn finish(self, outcome: OutcomeCode) {
+        self.metrics.observe(
+            self.operation,
+            self.phase,
+            self.site,
+            outcome,
+            self.started.elapsed(),
+        );
+    }
+}
+
+impl Drop for OwnedCallSample {
+    fn drop(&mut self) {
+        if self.active_listener {
+            self.metrics
+                .active_listeners
+                .fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(crate) fn outcome_of(ok: bool) -> OutcomeCode {
     if ok {
         OutcomeCode::Ok
@@ -532,6 +577,11 @@ impl Instrumentation {
     #[inline]
     pub(crate) fn metrics(&self) -> Option<&Metrics> {
         self.metrics.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn metrics_arc(&self) -> Option<Arc<Metrics>> {
+        self.metrics.clone()
     }
 
     pub(crate) fn snapshot(&self) -> ObservabilitySnapshot {

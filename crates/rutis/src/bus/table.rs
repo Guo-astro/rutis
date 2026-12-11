@@ -33,35 +33,30 @@ fn live_for_selection(entry: &Entry) -> bool {
     entry.live()
 }
 
+/// Hot dispatch fields are grouped first (`#[repr(C)]`) so sweeping 64+
+/// listeners touches a single 64-byte cache line per entry.
+#[repr(C)]
 pub(crate) struct Entry {
+    pub owner: Arc<Owner>,
+    pub generation: u64,
+    pub calls: AtomicU64,
+    pub body: Body,
+    pub ctx: Ctx,
+    pub withdrawn: AtomicBool,
+    pub once: bool,
+    pub claimed: AtomicBool,
+    #[cfg(feature = "observability")]
+    pub code_site: u32,
+    // Cold registration / diagnostics metadata:
     pub id: u64,
     /// Registration order: smaller first (protocol spec §4.3).
     pub position: i64,
     /// The name, or the prefix of a prefix entry.
     pub name: Arc<str>,
-    pub prefix: bool,
-    pub once: bool,
-    pub prepend: bool,
     pub info: Arc<ListenerInfo>,
     pub origin: Option<u64>,
-    pub body: Body,
-    /// The registering context: what a Rust listener is called with.
-    pub ctx: Ctx,
-    /// The listener state of the registering fiber and the calls its unload
-    /// waits for (#1126): a call reads it directly, without upgrading a
-    /// `Weak` to the fiber, which was a read-modify-write on the fiber's
-    /// strong count for every call. The registering fiber itself is the one
-    /// `ctx` belongs to ([`Ctx::weak_fiber`]), for what asks who owns the
-    /// entry; no call takes that path.
-    pub owner: Arc<Owner>,
-    pub generation: u64,
-    pub withdrawn: AtomicBool,
-    /// A `once` entry's first call started ([`super::EventBus::start`]).
-    pub claimed: AtomicBool,
-    pub calls: AtomicU64,
-    /// Opaque registration site for the optional observability store.
-    #[cfg(feature = "observability")]
-    pub code_site: u32,
+    pub prefix: bool,
+    pub prepend: bool,
 }
 
 impl Entry {
@@ -113,6 +108,38 @@ impl Entry {
             return None;
         }
         Some(flight)
+    }
+}
+
+/// Outcome of admitting one entry for a dispatch id without borrowing a
+/// `DispatchFlight` across async suspension points (used by waterfall).
+pub(crate) enum Admit {
+    Skipped,
+    AlreadyCounted,
+    NewlyCounted,
+}
+
+impl Entry {
+    #[inline]
+    pub(crate) fn admit_for_dispatch(&self, dispatch: u64) -> Admit {
+        let owner = &*self.owner;
+        let newly = owner.counted_by.load(Ordering::Relaxed) != dispatch;
+        if newly {
+            owner.begin_event();
+            owner.counted_by.store(dispatch, Ordering::Relaxed);
+        }
+        if self.live() {
+            return if newly {
+                Admit::NewlyCounted
+            } else {
+                Admit::AlreadyCounted
+            };
+        }
+        if newly {
+            owner.counted_by.store(0, Ordering::Relaxed);
+            owner.finish_event();
+        }
+        Admit::Skipped
     }
 }
 

@@ -4,7 +4,9 @@
 use crate::host::CtxHost;
 use crate::internal::CtxInternal;
 pub(crate) mod emit_queue;
+pub(crate) mod inline_future;
 pub(crate) mod run;
+pub(crate) mod slot_slab;
 pub(crate) mod snapshot;
 pub(crate) mod table;
 
@@ -906,7 +908,7 @@ impl EventBus {
     /// with its first call, and the count a subscription reports moves on.
     /// `false` when another call claimed the `once` entry first: it is
     /// skipped, as a withdrawn entry is.
-    fn claimed(&self, entry: &Arc<Entry>) -> bool {
+    pub(crate) fn claimed(&self, entry: &Arc<Entry>) -> bool {
         if entry.once {
             if entry.claimed.swap(true, Ordering::SeqCst) {
                 return false;
@@ -1009,7 +1011,7 @@ impl EventBus {
                     return finish_empty(started);
                 }
                 let observed = observe_emit(ctx);
-                let owned = Arc::new(OwnedInv {
+                let owned = OwnedInv {
                     bus: self.clone(),
                     emitter: ctx.clone(),
                     name: name.clone(),
@@ -1017,7 +1019,7 @@ impl EventBus {
                     payload,
                     dispatch: self.dispatch_id(),
                     origin: opts.origin,
-                });
+                };
                 state.next_emit += 1;
                 let seq = state.next_emit;
                 let queue = match state.queues.get(name.as_str()) {
@@ -1096,7 +1098,7 @@ impl EventBus {
         started: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<(), Error> {
         let observed = observe_emit(ctx);
-        let owned = Arc::new(OwnedInv {
+        let owned = OwnedInv {
             bus: self.clone(),
             emitter: ctx.clone(),
             name: name.clone(),
@@ -1104,7 +1106,7 @@ impl EventBus {
             payload,
             dispatch: self.dispatch_id(),
             origin: opts.origin,
-        });
+        };
         let mut state = self.core.state.lock().unwrap();
         state.next_emit += 1;
         let seq = state.next_emit;
@@ -1139,40 +1141,81 @@ impl EventBus {
         Ok(())
     }
 
+    pub(crate) async fn parallel_async(
+        &self,
+        ctx: &Ctx,
+        name: EventName,
+        payload: Payload,
+        mut opts: Opts,
+    ) -> Result<(), Error> {
+        let entries = if opts.filter.is_none() {
+            self.snapshot_fast(ctx, &name, Mode::Parallel, &**payload.arc(), &mut opts)?
+        } else {
+            let raw = self.snapshot(ctx, &name, Mode::Parallel, &**payload.arc(), &mut opts)?;
+            FastEntries::Owned(filter_any(&name, raw, opts.filter.take()).await?)
+        };
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let observed = observe_selection_if_live(ctx, &entries);
+        let inv = Inv {
+            bus: self,
+            emitter: ctx,
+            name: &name,
+            mode: Mode::Parallel,
+            event: payload.as_ref(),
+            dispatch: self.dispatch_id(),
+            origin: opts.origin,
+        };
+        if observed {
+            run_parallel::<true>(&inv, &payload, entries, ctx.handle()).await
+        } else {
+            run_parallel::<false>(&inv, &payload, entries, ctx.handle()).await
+        }
+    }
+
     pub(crate) fn parallel_erased<'a>(
         &self,
         ctx: &'a Ctx,
         name: EventName,
         payload: Payload,
-        mut opts: Opts,
+        opts: Opts,
     ) -> BoxFuture<'a, Result<(), Error>> {
         let bus = self.clone();
-        Box::pin(async move {
-            let entries = if opts.filter.is_none() {
-                bus.snapshot_fast(ctx, &name, Mode::Parallel, &**payload.arc(), &mut opts)?
-            } else {
-                let raw = bus.snapshot(ctx, &name, Mode::Parallel, &**payload.arc(), &mut opts)?;
-                FastEntries::Owned(filter_any(&name, raw, opts.filter.take()).await?)
-            };
-            if entries.is_empty() {
-                return Ok(());
-            }
-            let observed = observe_selection_if_live(ctx, &entries);
-            let owned = Arc::new(OwnedInv {
-                bus: bus.clone(),
-                emitter: ctx.clone(),
-                name,
-                mode: Mode::Parallel,
-                payload,
-                dispatch: bus.dispatch_id(),
-                origin: opts.origin,
-            });
-            if observed {
-                run_parallel::<true>(owned, entries, ctx.handle()).await
-            } else {
-                run_parallel::<false>(owned, entries, ctx.handle()).await
-            }
-        })
+        Box::pin(async move { bus.parallel_async(ctx, name, payload, opts).await })
+    }
+
+    pub(crate) async fn serial_async(
+        &self,
+        ctx: &Ctx,
+        name: EventName,
+        payload: Payload,
+        mut opts: Opts,
+    ) -> Result<Option<Value>, Error> {
+        let entries = if opts.filter.is_none() {
+            self.snapshot_fast(ctx, &name, Mode::Serial, &**payload.arc(), &mut opts)?
+        } else {
+            let raw = self.snapshot(ctx, &name, Mode::Serial, &**payload.arc(), &mut opts)?;
+            FastEntries::Owned(filter_any(&name, raw, opts.filter.take()).await?)
+        };
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let observed = observe_selection_if_live(ctx, &entries);
+        let inv = Inv {
+            bus: self,
+            emitter: ctx,
+            name: &name,
+            mode: Mode::Serial,
+            event: payload.as_ref(),
+            dispatch: self.dispatch_id(),
+            origin: opts.origin,
+        };
+        if observed {
+            run_serial::<true>(&inv, &entries).await
+        } else {
+            run_serial::<false>(&inv, &entries).await
+        }
     }
 
     pub(crate) fn serial_erased<'a>(
@@ -1180,35 +1223,63 @@ impl EventBus {
         ctx: &'a Ctx,
         name: EventName,
         payload: Payload,
-        mut opts: Opts,
+        opts: Opts,
     ) -> BoxFuture<'a, Result<Option<Value>, Error>> {
         let bus = self.clone();
-        Box::pin(async move {
-            let entries = if opts.filter.is_none() {
-                bus.snapshot_fast(ctx, &name, Mode::Serial, &**payload.arc(), &mut opts)?
-            } else {
-                let raw = bus.snapshot(ctx, &name, Mode::Serial, &**payload.arc(), &mut opts)?;
-                FastEntries::Owned(filter_any(&name, raw, opts.filter.take()).await?)
-            };
-            if entries.is_empty() {
-                return Ok(None);
-            }
-            let observed = observe_selection_if_live(ctx, &entries);
+        Box::pin(async move { bus.serial_async(ctx, name, payload, opts).await })
+    }
+
+    pub(crate) async fn waterfall_async(
+        &self,
+        ctx: &Ctx,
+        name: EventName,
+        payload: Payload,
+        terminal: Box<dyn ErasedTerminal + Send>,
+        mut opts: Opts,
+    ) -> Result<Option<Value>, Error> {
+        let entries = if opts.filter.is_none() {
+            self.snapshot_fast(
+                ctx,
+                &name,
+                Mode::Waterfall,
+                payload.as_ref().as_any(),
+                &mut opts,
+            )?
+        } else {
+            let raw = self.snapshot(
+                ctx,
+                &name,
+                Mode::Waterfall,
+                payload.as_ref().as_any(),
+                &mut opts,
+            )?;
+            FastEntries::Owned(filter_any(&name, raw, opts.filter.take()).await?)
+        };
+        if entries.is_empty() {
+            // No listener: the terminal alone, with no chain to share.
             let inv = Inv {
-                bus: &bus,
+                bus: self,
                 emitter: ctx,
                 name: &name,
-                mode: Mode::Serial,
+                mode: Mode::Waterfall,
                 event: payload.as_ref(),
-                dispatch: bus.dispatch_id(),
+                dispatch: 0,
                 origin: opts.origin,
             };
-            if observed {
-                run_serial::<true>(&inv, &entries).await
-            } else {
-                run_serial::<false>(&inv, &entries).await
-            }
-        })
+            return run::call_terminal(&*terminal, &inv).await;
+        }
+        let dispatch = self.dispatch_id();
+        observe_selection_if_live(ctx, &entries);
+        let inv = OwnedInv {
+            bus: self.clone(),
+            emitter: ctx.clone(),
+            name,
+            mode: Mode::Waterfall,
+            payload,
+            dispatch,
+            origin: opts.origin,
+        };
+        AsyncNext::start(inv, entries, terminal).run().await
     }
 
     pub(crate) fn waterfall_erased<'a>(
@@ -1217,53 +1288,12 @@ impl EventBus {
         name: EventName,
         payload: Payload,
         terminal: Box<dyn ErasedTerminal + Send>,
-        mut opts: Opts,
+        opts: Opts,
     ) -> BoxFuture<'a, Result<Option<Value>, Error>> {
         let bus = self.clone();
         Box::pin(async move {
-            let entries = if opts.filter.is_none() {
-                bus.snapshot_fast(
-                    ctx,
-                    &name,
-                    Mode::Waterfall,
-                    payload.as_ref().as_any(),
-                    &mut opts,
-                )?
-            } else {
-                let raw = bus.snapshot(
-                    ctx,
-                    &name,
-                    Mode::Waterfall,
-                    payload.as_ref().as_any(),
-                    &mut opts,
-                )?;
-                FastEntries::Owned(filter_any(&name, raw, opts.filter.take()).await?)
-            };
-            let dispatch = bus.dispatch_id();
-            if entries.is_empty() {
-                // No listener: the terminal alone, with no chain to share.
-                let inv = Inv {
-                    bus: &bus,
-                    emitter: ctx,
-                    name: &name,
-                    mode: Mode::Waterfall,
-                    event: payload.as_ref(),
-                    dispatch,
-                    origin: opts.origin,
-                };
-                return terminal.call(&inv).await;
-            }
-            observe_selection_if_live(ctx, &entries);
-            let inv = OwnedInv {
-                bus,
-                emitter: ctx.clone(),
-                name,
-                mode: Mode::Waterfall,
-                payload,
-                dispatch,
-                origin: opts.origin,
-            };
-            AsyncNext::start(inv, entries, terminal).invoke().await
+            bus.waterfall_async(ctx, name, payload, terminal, opts)
+                .await
         })
     }
 
