@@ -1,3 +1,4 @@
+use std::any::TypeId;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -28,7 +29,7 @@ use crate::observability::{
     outcome_of, Instrumentation, ObservabilitySnapshot, OperationId, Phase, SITE_SERVICE_LOOKUP,
 };
 use crate::plugin::{DynPlugin, PluginFactory};
-use crate::registry::{Binding, Registry, StoredValue, ValueSlot};
+use crate::registry::{Binding, PlainGet, Registry, StoredValue, ValueSlot};
 use crate::writer::ServiceWriter;
 
 pub(crate) struct Shared {
@@ -66,6 +67,14 @@ impl Shared {
     }
 }
 
+/// Cached plain dependency slot for lock-free `Ctx::require::<T>()` verification.
+/// Populated only after `require_inner_impl` verifies declaration, non-self-access,
+/// and records `ServiceAccess` in `fiber.accesses`; reset on `FiberInner::load()`.
+pub(crate) struct PlainInjectSlot {
+    pub(crate) type_id: TypeId,
+    pub(crate) recorded_binding: AtomicU64,
+}
+
 pub(crate) struct CtxInner {
     pub(crate) shared: Arc<Shared>,
     pub(crate) parent: Option<Ctx>,
@@ -73,6 +82,7 @@ pub(crate) struct CtxInner {
     pub(crate) owner: Arc<Owner>,
     pub(crate) isolate: Option<(TypeKey, ScopeId)>,
     pub(crate) has_isolate: bool,
+    pub(crate) plain_injects: Option<Arc<[PlainInjectSlot]>>,
     pub(crate) instance: InstanceId,
     pub(crate) plugin_id: PluginId,
     pub(crate) closing: Arc<AtomicBool>,
@@ -174,6 +184,7 @@ impl Ctx {
         fiber: Weak<FiberInner>,
         owner: Arc<Owner>,
         isolate: Option<(TypeKey, ScopeId)>,
+        plain_injects: Option<Arc<[PlainInjectSlot]>>,
         instance: InstanceId,
         plugin_id: PluginId,
         closing: Arc<AtomicBool>,
@@ -186,6 +197,7 @@ impl Ctx {
             owner,
             isolate,
             has_isolate,
+            plain_injects: if has_isolate { None } else { plain_injects },
             instance,
             plugin_id,
             closing,
@@ -209,12 +221,31 @@ impl Ctx {
             owner,
             isolate: None,
             has_isolate: false,
+            plain_injects: None,
             instance,
             plugin_id,
             closing,
             generation: None,
             generation_token: None,
         }))
+    }
+
+    #[inline]
+    pub(crate) fn has_isolate(&self) -> bool {
+        self.0.has_isolate
+    }
+
+    #[inline]
+    pub(crate) fn plain_injects(&self) -> Option<&Arc<[PlainInjectSlot]>> {
+        self.0.plain_injects.as_ref()
+    }
+
+    pub(crate) fn reset_plain_inject_cache(&self) {
+        if let Some(slots) = &self.0.plain_injects {
+            for slot in slots.iter() {
+                slot.recorded_binding.store(0, Ordering::Release);
+            }
+        }
     }
 
     pub(crate) fn weak_fiber(&self) -> Weak<FiberInner> {
@@ -233,6 +264,7 @@ impl Ctx {
             owner: self.0.owner.clone(),
             isolate: self.0.isolate.clone(),
             has_isolate: self.0.has_isolate,
+            plain_injects: self.0.plain_injects.clone(),
             instance: self.0.instance,
             plugin_id: self.0.plugin_id,
             closing: self.0.closing.clone(),
@@ -372,15 +404,19 @@ impl Ctx {
 
     /// The scope for `key`: walks up the parent contexts and takes the nearest
     /// isolate of that key.
+    #[inline]
     pub(crate) fn scope_for(&self, key: &TypeKey) -> Option<ScopeId> {
-        let mut current = Some(self.clone());
+        if !self.0.has_isolate {
+            return None;
+        }
+        let mut current: Option<&CtxInner> = Some(&self.0);
         while let Some(ctx) = current {
-            if let Some((k, scope)) = &ctx.0.isolate {
+            if let Some((k, scope)) = &ctx.isolate {
                 if k == key {
                     return Some(scope.clone());
                 }
             }
-            current = ctx.0.parent.clone();
+            current = ctx.parent.as_ref().map(|p| &*p.0);
         }
         None
     }
@@ -395,7 +431,13 @@ impl Ctx {
     /// An optional read: it does not gate and creates no reload relation;
     /// diagnostics record it as an undeclared access. `T` may be a trait
     /// object. Services a plugin needs go in its `Deps`.
+    #[inline]
     pub fn get<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        if !self.0.has_isolate && self.0.owner.is_active_alive() {
+            if let PlainGet::Hit(result) = self.0.shared.registry.get_plain_active::<T>() {
+                return result;
+            }
+        }
         self.read_optional::<T>(TypeKey::of::<T>())
     }
 
@@ -642,6 +684,20 @@ impl Ctx {
                     failure: reason,
                 },
             );
+            if result.is_ok() && !self.0.has_isolate && provision.is_none() && !own_service {
+                if let (Some(slots), Some(binding), Some(tid)) =
+                    (&self.0.plain_injects, binding.as_ref(), key.plain_type_id())
+                {
+                    if binding.id != 0 {
+                        for slot in slots.iter() {
+                            if slot.type_id == tid {
+                                slot.recorded_binding.store(binding.id, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
         result
     }
@@ -690,7 +746,7 @@ impl Ctx {
                 return (None, found);
             }
         }
-        (binding.value.snapshot().downcast::<T>(), found)
+        (binding.value.downcast::<T>(), found)
     }
 
     fn record_access(
@@ -1078,12 +1134,14 @@ impl Ctx {
                     key.clone(),
                     scope.clone(),
                     Binding {
+                        id: 0,
                         value: if mutable {
                             ValueSlot::Mutable(Mutex::new(StoredValue::new(value)))
                         } else {
                             ValueSlot::Fixed(StoredValue::new(value))
                         },
                         provider: Arc::downgrade(fiber),
+                        provider_owner: Some(fiber.owner.clone()),
                         provider_id: fiber.id,
                         provider_gen,
                         removing: AtomicBool::new(false),
@@ -1781,6 +1839,7 @@ impl crate::host::CtxHost for Ctx {
             self.0.fiber.clone(),
             self.0.owner.clone(),
             Some((key.into(), Arc::from(label))),
+            None,
             self.instance(),
             self.0.plugin_id,
             self.0.closing.clone(),
@@ -1854,7 +1913,32 @@ impl crate::host::CtxHost for Ctx {
     }
 
     #[track_caller]
+    #[inline]
     fn require<T: ?Sized + Send + Sync + 'static>(&self) -> Result<Arc<T>, ServiceReadError> {
+        if !self.0.has_isolate {
+            #[cfg(feature = "observability")]
+            let has_metrics = self.shared().metrics().is_some();
+            #[cfg(not(feature = "observability"))]
+            let has_metrics = false;
+            if !has_metrics && self.0.owner.is_active_alive() {
+                if let Some(slots) = &self.0.plain_injects {
+                    let tid = TypeId::of::<T>();
+                    for slot in slots.iter() {
+                        if slot.type_id == tid {
+                            let recorded = slot.recorded_binding.load(Ordering::Acquire);
+                            if recorded != 0 {
+                                if let Some(value) =
+                                    self.0.shared.registry.require_plain_fast::<T>(recorded)
+                                {
+                                    return Ok(value);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         self.require_inner(TypeKey::of::<T>(), std::panic::Location::caller(), None)
     }
 

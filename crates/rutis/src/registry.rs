@@ -1,25 +1,29 @@
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::diagnostics::{BindingDiagnostics, DependencyStatus};
 use crate::error::{Error, ErrorKind};
-use crate::fiber::{FiberInner, FiberState, Intent, PluginId};
+use crate::fiber::{FiberInner, FiberState, Intent, Owner, PluginId};
+use crate::hash::FxHashMap;
 use crate::key::{ScopeId, TypeKey};
 
-/// Type-erased service value. The value is kept as an `Arc<T>` behind `dyn Any`,
-/// so `T` may be unsized (trait-object registrations).
+/// Type-erased service value stored behind a single `Arc<dyn Any + Send + Sync>`
+/// carrying the inner `Arc<T>` so `T` may be unsized (trait-object registrations).
 #[derive(Clone)]
-pub(crate) struct StoredValue(Arc<Box<dyn Any + Send + Sync>>);
+pub(crate) struct StoredValue(Arc<dyn Any + Send + Sync>);
 
 impl StoredValue {
+    #[inline]
     pub(crate) fn new<T: ?Sized + Send + Sync + 'static>(value: Arc<T>) -> Self {
-        Self(Arc::new(Box::new(value) as Box<dyn Any + Send + Sync>))
+        Self(Arc::new(value) as Arc<dyn Any + Send + Sync>)
     }
 
+    #[inline]
     pub(crate) fn downcast<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        // Box<dyn Any> 擦除的具体类型是内层 Arc<T>(不是 Box<Arc<T>>)
-        (**self.0).downcast_ref::<Arc<T>>().cloned()
+        (*self.0).downcast_ref::<Arc<T>>().cloned()
     }
 }
 
@@ -27,13 +31,18 @@ impl StoredValue {
 /// (lookup, dependency resolution, removal) shares the same instance and sees
 /// `removing` as soon as it is set.
 pub(crate) struct Binding {
+    /// Monotonic identifier assigned on `insert_binding` (non-zero in registry).
+    pub id: u64,
     pub value: ValueSlot,
     pub provider: Weak<FiberInner>,
+    /// Owner handle of the provider fiber for lock-free `Active` checks without
+    /// `Weak::upgrade` (None only in synthetic registry prop tests).
+    pub provider_owner: Option<Arc<Owner>>,
     pub provider_id: PluginId,
     pub provider_gen: u64,
     /// Removal has started: strict reads fail at once. The binding stays until its
     /// consumers have drained, so the provider's subtree can still read it.
-    pub removing: std::sync::atomic::AtomicBool,
+    pub removing: AtomicBool,
 }
 
 /// Who holds `binding`, as a message names it: the row providing it, `the
@@ -56,10 +65,19 @@ pub(crate) enum ValueSlot {
 }
 
 impl ValueSlot {
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> StoredValue {
         match self {
             Self::Fixed(value) => value.clone(),
             Self::Mutable(value) => value.lock().unwrap().clone(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn downcast<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        match self {
+            Self::Fixed(value) => value.downcast::<T>(),
+            Self::Mutable(value) => value.lock().unwrap().downcast::<T>(),
         }
     }
 
@@ -74,19 +92,57 @@ impl ValueSlot {
     }
 }
 
+#[derive(Default)]
+struct BindingsTable {
+    /// Unqualified, non-instanced, unscoped bindings keyed directly by `TypeId`.
+    plain: FxHashMap<TypeId, (TypeKey, Arc<Binding>)>,
+    /// Qualified, instanced, or isolate-scoped bindings.
+    scoped: FxHashMap<(TypeKey, Option<ScopeId>), Arc<Binding>>,
+    /// Monotonic counter bumped on table writes and removal linearization.
+    version: u64,
+}
+
+impl BindingsTable {
+    #[inline]
+    fn get(&self, key: &TypeKey, scope: Option<&ScopeId>) -> Option<&Arc<Binding>> {
+        if scope.is_none() {
+            if let Some(tid) = key.plain_type_id() {
+                return self.plain.get(&tid).map(|(_, b)| b);
+            }
+        }
+        self.scoped.get(&(key.clone(), scope.cloned()))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.plain.len() + self.scoped.len()
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.plain.capacity() + self.scoped.capacity()
+    }
+}
+
+pub(crate) enum PlainGet<T: ?Sized> {
+    Hit(Option<Arc<T>>),
+    Slow,
+}
+
 /// The service registry, with an index of the fibers that declare each key as
 /// a dependency.
 pub(crate) struct Registry {
-    bindings: Mutex<HashMap<(TypeKey, Option<ScopeId>), Arc<Binding>>>,
+    bindings: crate::sync::RwLock<BindingsTable>,
+    next_binding_id: AtomicU64,
     /// Injection index: `TypeKey` → the fibers that declare a dependency on it.
-    inject_index: Mutex<HashMap<TypeKey, Vec<Weak<FiberInner>>>>,
+    inject_index: Mutex<FxHashMap<TypeKey, Vec<Weak<FiberInner>>>>,
 }
 
 /// Shrinks a map after entries were removed, so its capacity does not stay at
 /// its peak. It shrinks when the capacity exceeds 64 slots and the length is
 /// under a quarter of it; this leaves small tables alone and spreads the cost
 /// over the times the threshold is crossed.
-fn shrink_if_sparse<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+fn shrink_if_sparse<K: Eq + std::hash::Hash, V, S: BuildHasher>(map: &mut HashMap<K, V, S>) {
     if map.capacity() > 64 && map.len() * 4 < map.capacity() {
         map.shrink_to_fit();
     }
@@ -104,15 +160,16 @@ fn shrink_vec_if_sparse<T>(list: &mut Vec<T>) {
 impl Registry {
     pub(crate) fn new() -> Self {
         Self {
-            bindings: Mutex::new(HashMap::new()),
-            inject_index: Mutex::new(HashMap::new()),
+            bindings: crate::sync::RwLock::new(BindingsTable::default()),
+            next_binding_id: AtomicU64::new(1),
+            inject_index: Mutex::new(FxHashMap::default()),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn table_counts(&self) -> (usize, usize) {
         (
-            self.bindings.lock().unwrap().len(),
+            self.bindings.read().unwrap().len(),
             self.inject_index.lock().unwrap().len(),
         )
     }
@@ -121,7 +178,7 @@ impl Registry {
     #[cfg(test)]
     pub(crate) fn table_capacities(&self) -> (usize, usize) {
         (
-            self.bindings.lock().unwrap().capacity(),
+            self.bindings.read().unwrap().capacity(),
             self.inject_index.lock().unwrap().capacity(),
         )
     }
@@ -137,13 +194,12 @@ impl Registry {
         &self,
         key: TypeKey,
         scope: Option<ScopeId>,
-        binding: Binding,
+        mut binding: Binding,
         name: &str,
     ) -> Result<Arc<Binding>, Error> {
-        let mut bindings = self.bindings.lock().unwrap();
-        let entry = (key.clone(), scope.clone());
-        if let Some(existing) = bindings.get(&entry) {
-            if !existing.removing.load(std::sync::atomic::Ordering::SeqCst) {
+        let mut bindings = self.bindings.write().unwrap();
+        if let Some(existing) = bindings.get(&key, scope.as_ref()) {
+            if !existing.removing.load(Ordering::SeqCst) {
                 return Err(ErrorKind::ServiceExists(crate::service::taken_message(
                     name,
                     &holder(existing),
@@ -153,14 +209,62 @@ impl Registry {
             // 摘除进行中的绑定可被同键新 provide 替换(TS dispose 同步释放
             // 注册表槽位;旧绑定由驱逐方按 Arc 身份 finalize,不误伤新绑定)
         }
+        binding.id = self.next_binding_id.fetch_add(1, Ordering::Relaxed);
         let stored = Arc::new(binding);
-        bindings.insert(entry, stored.clone());
+        if scope.is_none() {
+            if let Some(tid) = key.plain_type_id() {
+                bindings.plain.insert(tid, (key, stored.clone()));
+                return Ok(stored);
+            }
+        }
+        bindings.scoped.insert((key, scope), stored.clone());
         Ok(stored)
     }
 
     pub(crate) fn lookup(&self, key: &TypeKey, scope: Option<&ScopeId>) -> Option<Arc<Binding>> {
-        let bindings = self.bindings.lock().unwrap();
-        bindings.get(&(key.clone(), scope.cloned())).cloned()
+        let bindings = self.bindings.read().unwrap();
+        bindings.get(key, scope).cloned()
+    }
+
+    /// Fast path for `Ctx::get::<T>()` when the caller has no isolate and is `Active`.
+    #[inline]
+    pub(crate) fn get_plain_active<T: ?Sized + Send + Sync + 'static>(&self) -> PlainGet<T> {
+        let bindings = self.bindings.read().unwrap();
+        let Some((_, binding)) = bindings.plain.get(&TypeId::of::<T>()) else {
+            return PlainGet::Hit(None);
+        };
+        if !binding.removing.load(Ordering::SeqCst)
+            && binding
+                .provider_owner
+                .as_ref()
+                .is_some_and(|owner| owner.is_active_alive())
+        {
+            PlainGet::Hit(binding.value.downcast::<T>())
+        } else {
+            PlainGet::Slow
+        }
+    }
+
+    /// Fast path for `Ctx::require::<T>()` when the caller has no isolate, is
+    /// `Active`, and already recorded strict access to `expected_id` in this generation.
+    #[inline]
+    pub(crate) fn require_plain_fast<T: ?Sized + Send + Sync + 'static>(
+        &self,
+        expected_id: u64,
+    ) -> Option<Arc<T>> {
+        let bindings = self.bindings.read().unwrap();
+        let (_, binding) = bindings.plain.get(&TypeId::of::<T>())?;
+        if binding.id == expected_id
+            && !binding.removing.load(Ordering::SeqCst)
+            && binding
+                .provider_owner
+                .as_ref()
+                .is_some_and(|owner| owner.is_active_alive())
+        {
+            binding.value.downcast::<T>()
+        } else {
+            None
+        }
     }
 
     /// Commit a mutable value only while this exact binding still occupies
@@ -175,14 +279,11 @@ impl Registry {
         expected: &Arc<Binding>,
         value: StoredValue,
     ) -> Result<StoredValue, StoredValue> {
-        let bindings = self.bindings.lock().unwrap();
-        let current = bindings.get(&(key.clone(), scope.cloned()));
-        let Some(current) = current else {
+        let bindings = self.bindings.read().unwrap();
+        let Some(current) = bindings.get(key, scope) else {
             return Err(value);
         };
-        if !Arc::ptr_eq(current, expected)
-            || current.removing.load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if !Arc::ptr_eq(current, expected) || current.removing.load(Ordering::SeqCst) {
             return Err(value);
         }
         match &current.value {
@@ -201,30 +302,39 @@ impl Registry {
         scope: Option<&ScopeId>,
         expected: &Arc<Binding>,
     ) {
-        let bindings = self.bindings.lock().unwrap();
+        let mut bindings = self.bindings.write().unwrap();
         if bindings
-            .get(&(key.clone(), scope.cloned()))
+            .get(key, scope)
             .is_some_and(|current| Arc::ptr_eq(current, expected))
         {
-            expected
-                .removing
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            expected.removing.store(true, Ordering::SeqCst);
+            bindings.version = bindings.version.wrapping_add(1);
         }
     }
 
     pub(crate) fn bindings_snapshot(&self) -> Vec<BindingDiagnostics> {
-        self.bindings
-            .lock()
-            .unwrap()
+        let bindings = self.bindings.read().unwrap();
+        let plain = bindings
+            .plain
+            .values()
+            .map(|(key, binding)| BindingDiagnostics {
+                key: key.clone(),
+                scope: None,
+                provider: binding.provider_id,
+                generation: binding.provider_gen,
+                removing: binding.removing.load(Ordering::SeqCst),
+            });
+        let scoped = bindings
+            .scoped
             .iter()
             .map(|((key, scope), binding)| BindingDiagnostics {
                 key: key.clone(),
                 scope: scope.as_ref().map(|s| s.to_string()),
                 provider: binding.provider_id,
                 generation: binding.provider_gen,
-                removing: binding.removing.load(std::sync::atomic::Ordering::SeqCst),
-            })
-            .collect()
+                removing: binding.removing.load(Ordering::SeqCst),
+            });
+        plain.chain(scoped).collect()
     }
 
     pub(crate) fn dependency_status(
@@ -239,9 +349,15 @@ impl Registry {
     }
 
     /// Status of one binding snapshot.
+    #[inline]
     pub(crate) fn binding_status(binding: &Binding) -> DependencyStatus {
-        if binding.removing.load(std::sync::atomic::Ordering::SeqCst) {
+        if binding.removing.load(Ordering::SeqCst) {
             return DependencyStatus::Removing;
+        }
+        if let Some(owner) = &binding.provider_owner {
+            if owner.is_active_alive() {
+                return DependencyStatus::Ready;
+            }
         }
         let Some(provider) = binding.provider.upgrade() else {
             return DependencyStatus::Missing;
@@ -263,13 +379,27 @@ impl Registry {
         scope: Option<ScopeId>,
         expected: &Arc<Binding>,
     ) -> bool {
-        let mut bindings = self.bindings.lock().unwrap();
+        let mut bindings = self.bindings.write().unwrap();
+        if scope.is_none() {
+            if let Some(tid) = key.plain_type_id() {
+                let still_old = bindings
+                    .plain
+                    .get(&tid)
+                    .is_some_and(|(_, b)| Arc::ptr_eq(b, expected));
+                if still_old {
+                    bindings.plain.remove(&tid);
+                    shrink_if_sparse(&mut bindings.plain);
+                }
+                return still_old;
+            }
+        }
         let still_old = bindings
+            .scoped
             .get(&(key.clone(), scope.clone()))
             .is_some_and(|b| Arc::ptr_eq(b, expected));
         if still_old {
-            bindings.remove(&(key, scope));
-            shrink_if_sparse(&mut bindings);
+            bindings.scoped.remove(&(key, scope));
+            shrink_if_sparse(&mut bindings.scoped);
         }
         still_old
     }
@@ -359,8 +489,15 @@ impl Registry {
         key: &TypeKey,
         scope: Option<&ScopeId>,
     ) -> Option<(PluginId, u64)> {
-        let binding = self.lookup(key, scope)?;
-        if binding.removing.load(std::sync::atomic::Ordering::SeqCst) {
+        let bindings = self.bindings.read().unwrap();
+        let binding = bindings.get(key, scope)?;
+        if binding.removing.load(Ordering::SeqCst) {
+            return None;
+        }
+        if let Some(owner) = &binding.provider_owner {
+            if owner.is_active_alive() {
+                return Some((binding.provider_id, binding.provider_gen));
+            }
             return None;
         }
         let provider = binding.provider.upgrade()?;

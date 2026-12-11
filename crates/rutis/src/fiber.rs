@@ -480,6 +480,7 @@ impl Drop for FiberInner {
     /// whether the fiber exists.
     fn drop(&mut self) {
         self.owner.state.stop();
+        self.owner.mark_dropped();
     }
 }
 
@@ -1092,6 +1093,7 @@ impl FiberInner {
             tr.generation
         };
         this.accesses.lock().unwrap().clear();
+        this.ctx.reset_plain_inject_cache();
         this.flush_status();
         drop(_admission);
 
@@ -1798,6 +1800,35 @@ fn spawn_fiber_inner(
     };
     let parent_fiber = parent_ctx.map(|p| p.weak_fiber());
 
+    let plain_injects = parent_ctx.and_then(|parent| {
+        if closed || parent.has_isolate() {
+            return None;
+        }
+        let mut tids: Vec<TypeId> = Vec::new();
+        if let Some(parent_slots) = parent.plain_injects() {
+            tids.extend(parent_slots.iter().map(|s| s.type_id));
+        }
+        for key in &declared_injects {
+            if let Some(tid) = key.plain_type_id() {
+                if !tids.contains(&tid) {
+                    tids.push(tid);
+                }
+            }
+        }
+        if tids.is_empty() {
+            None
+        } else {
+            let slots: Vec<crate::ctx::PlainInjectSlot> = tids
+                .into_iter()
+                .map(|type_id| crate::ctx::PlainInjectSlot {
+                    type_id,
+                    recorded_binding: std::sync::atomic::AtomicU64::new(0),
+                })
+                .collect();
+            Some(Arc::from(slots))
+        }
+    });
+
     let owner = Arc::new(Owner::new(!closed, closed, initial_live, initial));
     let this = Arc::new_cyclic(|weak: &Weak<FiberInner>| {
         let ctx = match parent_ctx {
@@ -1807,6 +1838,7 @@ fn spawn_fiber_inner(
                 weak.clone(),
                 owner.clone(),
                 None,
+                plain_injects.clone(),
                 instance,
                 id,
                 closing.clone(),

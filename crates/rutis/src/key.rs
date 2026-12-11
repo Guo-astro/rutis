@@ -133,6 +133,15 @@ impl TypeKey {
         self.type_id == TypeId::of::<T>()
     }
 
+    #[inline]
+    pub(crate) fn plain_type_id(&self) -> Option<TypeId> {
+        if self.qualifier.is_none() && self.instance.is_none() {
+            Some(self.type_id)
+        } else {
+            None
+        }
+    }
+
     /// The name of the key's type, for diagnostics.
     pub fn type_name(&self) -> &'static str {
         self.type_name
