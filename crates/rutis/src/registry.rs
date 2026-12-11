@@ -98,8 +98,6 @@ struct BindingsTable {
     plain: FxHashMap<TypeId, (TypeKey, Arc<Binding>)>,
     /// Qualified, instanced, or isolate-scoped bindings.
     scoped: FxHashMap<(TypeKey, Option<ScopeId>), Arc<Binding>>,
-    /// Monotonic counter bumped on table writes and removal linearization.
-    version: u64,
 }
 
 impl BindingsTable {
@@ -296,19 +294,24 @@ impl Registry {
     }
 
     /// Linearize service removal with mutable value commits.
+    ///
+    /// The write lock reads nothing, but it must exclude
+    /// [`Self::replace_mutable_if_current`]'s read section: that one commits a
+    /// mutable value after seeing `removing` clear, so a shared lock here
+    /// would let the two overlap and let a commit land behind a removal.
+    #[allow(clippy::readonly_write_lock)]
     pub(crate) fn mark_removing_if(
         &self,
         key: &TypeKey,
         scope: Option<&ScopeId>,
         expected: &Arc<Binding>,
     ) {
-        let mut bindings = self.bindings.write().unwrap();
+        let bindings = self.bindings.write().unwrap();
         if bindings
             .get(key, scope)
             .is_some_and(|current| Arc::ptr_eq(current, expected))
         {
             expected.removing.store(true, Ordering::SeqCst);
-            bindings.version = bindings.version.wrapping_add(1);
         }
     }
 
@@ -508,6 +511,8 @@ impl Registry {
     }
 }
 
+#[cfg(test)]
+mod fast_lookup_tests;
 #[cfg(test)]
 mod prop_tests;
 #[cfg(test)]
