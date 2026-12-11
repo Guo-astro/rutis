@@ -3,20 +3,22 @@
 
 use crate::host::CtxHost;
 use crate::internal::CtxInternal;
+pub(crate) mod emit_queue;
 pub(crate) mod run;
 pub(crate) mod table;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
+use emit_queue::{KeyQueue, QueuedEmit};
+
 use run::{
-    filter_any, filter_each, filter_sync, first_poll, report_listener, run_bail, run_parallel,
-    run_serial, AsyncNext, ErasedSyncTerminal, ErasedTerminal, FilterSpec, Inv, NoTerminal,
-    OwnedInv, RawTerm, Started, SyncNext,
+    filter_any, filter_each, filter_sync, run_bail, run_parallel, run_serial, AsyncNext,
+    ErasedSyncTerminal, ErasedTerminal, FilterSpec, Inv, NoTerminal, OwnedInv, RawTerm, SyncNext,
 };
 use table::{Body, DispatchFlight, Entry, Selected, Table};
 
@@ -126,13 +128,6 @@ pub struct EventSubscription {
     pub calls: u64,
 }
 
-/// The `emit` chain of one name: each emit starts its calls after the one
-/// before it did (§5.5).
-struct Tail {
-    generation: u64,
-    task: crate::sync::Task<()>,
-}
-
 #[derive(Default)]
 struct BusState {
     table: Table,
@@ -140,9 +135,9 @@ struct BusState {
     selected: Vec<SelectedHook>,
     watchers: Vec<(u64, Watcher)>,
     next_watcher: u64,
-    tails: HashMap<Arc<str>, Tail>,
-    /// Accepted emits whose calls have not all finished, by name.
-    backlog: HashMap<Arc<str>, BTreeMap<u64, Instant>>,
+    /// Per-name FIFO emit queues and their per-key backlogs (O(1) push, FIFO
+    /// complete, and single-key summary; O(log N) out-of-order complete).
+    queues: HashMap<Arc<str>, Arc<KeyQueue>>,
     next_emit: u64,
 }
 
@@ -211,6 +206,8 @@ struct BusCore {
     catalog: RwLock<CatalogSlot>,
     warned: Mutex<WarnedMismatches>,
     next_dispatch: AtomicU64,
+    /// Total live accepted emits across all queues (fast O(1) empty check for diagnostics).
+    active_backlogs: AtomicUsize,
 }
 
 /// The event bus of one root: one listener table for every mode.
@@ -220,64 +217,6 @@ struct BusCore {
 #[derive(Clone)]
 pub struct EventBus {
     core: Arc<BusCore>,
-}
-
-/// Holds an emit in its name's backlog until every call of it finished.
-pub(crate) struct EmitTicket {
-    bus: EventBus,
-    name: Arc<str>,
-    seq: u64,
-}
-
-std::thread_local! {
-    /// This thread holds the bus state while it spawns an emit's task: a
-    /// runtime shutting down drops the task's future inside `spawn`, and its
-    /// guards must not take the state again (a deadlock). They say so in
-    /// [`DROPPED_INLINE`]; the spawner, still holding the state, cleans up.
-    static SPAWNING_EMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The emit task's future was dropped inside `spawn`.
-    static DROPPED_INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-impl Drop for EmitTicket {
-    fn drop(&mut self) {
-        if SPAWNING_EMIT.with(std::cell::Cell::get) {
-            return;
-        }
-        let mut state = self.bus.core.state.lock().unwrap();
-        if let Some(list) = state.backlog.get_mut(&self.name) {
-            list.remove(&self.seq);
-            if list.is_empty() {
-                state.backlog.remove(&self.name);
-            }
-        }
-    }
-}
-
-struct TailCleanup {
-    bus: EventBus,
-    name: Arc<str>,
-    generation: u64,
-}
-
-impl Drop for TailCleanup {
-    fn drop(&mut self) {
-        if SPAWNING_EMIT.with(std::cell::Cell::get) {
-            DROPPED_INLINE.with(|dropped| dropped.set(true));
-            return;
-        }
-        let mut state = self.bus.core.state.lock().unwrap();
-        if state
-            .tails
-            .get(&self.name)
-            .is_some_and(|tail| tail.generation == self.generation)
-        {
-            state.tails.remove(&self.name);
-            if state.tails.capacity() > 64 && state.tails.len() * 4 < state.tails.capacity() {
-                state.tails.shrink_to_fit();
-            }
-        }
-    }
 }
 
 /// Options of one dispatch, beyond its name, mode and event.
@@ -321,6 +260,7 @@ impl EventBus {
                 catalog: RwLock::new(CatalogSlot::default()),
                 warned: Mutex::default(),
                 next_dispatch: AtomicU64::new(1),
+                active_backlogs: AtomicUsize::new(0),
             }),
         }
     }
@@ -684,7 +624,7 @@ impl EventBus {
     #[cfg(test)]
     pub(crate) fn table_counts(&self) -> (usize, usize, usize) {
         let state = self.core.state.lock().unwrap();
-        (state.table.len(), state.table.names(), state.tails.len())
+        (state.table.len(), state.table.names(), state.queues.len())
     }
 
     /// Allocated slots: (exact names, entries by id, emit chains).
@@ -692,7 +632,7 @@ impl EventBus {
     pub(crate) fn table_capacities(&self) -> (usize, usize, usize) {
         let state = self.core.state.lock().unwrap();
         let (names, ids) = state.table.capacities();
-        (names, ids, state.tails.capacity())
+        (names, ids, state.queues.capacity())
     }
 
     #[cfg(test)]
@@ -701,18 +641,26 @@ impl EventBus {
     }
 
     /// Accepted `emit`s whose calls have not all finished, per name.
+    ///
+    /// Returns in O(1) when no emits are active (`active_backlogs == 0`);
+    /// otherwise visits each active key in O(active names) using O(1)
+    /// per-key backlog summaries.
     pub(crate) fn backlogs(&self) -> Vec<crate::EventBacklog> {
+        if self.core.active_backlogs.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
         let now = Instant::now();
         let state = self.core.state.lock().unwrap();
         let mut backlogs: Vec<_> = state
-            .backlog
+            .queues
             .iter()
-            .filter_map(|(name, list)| {
-                let oldest = list.values().min()?;
+            .filter_map(|(name, queue)| {
+                let inner = queue.inner.lock().unwrap();
+                let (pending, oldest) = inner.backlog_summary()?;
                 Some(crate::EventBacklog {
                     name: name.to_string(),
-                    pending: list.len(),
-                    oldest: now.saturating_duration_since(*oldest),
+                    pending,
+                    oldest: now.saturating_duration_since(oldest),
                 })
             })
             .collect();
@@ -860,7 +808,20 @@ impl EventBus {
         payload: Payload,
         opts: Opts,
     ) -> Result<tokio::sync::oneshot::Receiver<()>, Error> {
-        self.emit_erased_inner(ctx, name, payload, opts)
+        let (started, receiver) = tokio::sync::oneshot::channel();
+        self.emit_erased_inner(ctx, name, payload, opts, Some(started))?;
+        Ok(receiver)
+    }
+
+    /// Fire-and-forget `emit` without allocating a `started` oneshot channel.
+    pub(crate) fn emit_erased_detached(
+        &self,
+        ctx: &Ctx,
+        name: Arc<str>,
+        payload: Payload,
+        opts: Opts,
+    ) -> Result<(), Error> {
+        self.emit_erased_inner(ctx, name, payload, opts, None)
     }
 
     fn emit_erased_inner(
@@ -869,53 +830,129 @@ impl EventBus {
         name: Arc<str>,
         payload: Payload,
         mut opts: Opts,
-    ) -> Result<tokio::sync::oneshot::Receiver<()>, Error> {
-        let (started, receiver) = tokio::sync::oneshot::channel();
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<(), Error> {
         let mut batch = None;
-        let entries: Selected = if opts.filter.is_none() {
-            // The emits of a name share one list (#977), and the listeners
-            // registered since it was built are added to it (#980). A copy
-            // per emit made a mass shutdown hold one copy per queued status
-            // change, each as long as the listeners.
-            let shared = self.snapshot_with(
-                ctx,
-                &name,
-                Mode::Emit,
-                &**payload.arc(),
-                &mut opts,
-                |table| table.shared(&name),
-            )?;
-            match shared {
-                Some(entries) => entries,
-                None => {
-                    let _ = started.send(());
-                    return Ok(receiver);
-                }
+        let finish_empty = |started: Option<tokio::sync::oneshot::Sender<()>>| {
+            if let Some(tx) = started {
+                let _ = tx.send(());
             }
-        } else {
-            let mut entries = self.snapshot(ctx, &name, Mode::Emit, &**payload.arc(), &mut opts)?;
-            match opts.filter.take() {
-                Some(FilterSpec::Each(keep)) => match filter_each(entries, &*keep) {
-                    Ok(kept) => entries = kept,
-                    Err(error) => {
-                        report_filter(ctx, &name, error);
-                        let _ = started.send(());
-                        return Ok(receiver);
-                    }
-                },
-                Some(batch_filter) => batch = Some(batch_filter),
-                None => {}
-            }
-            if entries.is_empty() {
-                let _ = started.send(());
-                return Ok(receiver);
-            }
-            Selected::from_vec(entries)
+            Ok(())
         };
-        if entries.is_empty() {
-            let _ = started.send(());
-            return Ok(receiver);
+
+        // Fast path: no filter — select and enqueue in a single `state` lock
+        // when no testing selection hooks are installed.
+        if opts.filter.is_none() {
+            self.ensure_bus(ctx)?;
+            if !opts.framework && name.starts_with(RESERVED_PREFIX) {
+                return Err(ErrorKind::ReservedEvent {
+                    name: name.to_string(),
+                }
+                .into());
+            }
+            if !opts.framework {
+                self.check_mode(ctx, &name, Mode::Emit, opts.emitter.as_deref())?;
+            }
+            let mut state = self.core.state.lock().unwrap();
+            let selected = state.table.shared(&name);
+            #[cfg(feature = "testing")]
+            let hooks = state.selected.clone();
+            #[cfg(not(feature = "testing"))]
+            let has_hooks = false;
+            #[cfg(feature = "testing")]
+            let has_hooks = !hooks.is_empty();
+
+            if !has_hooks {
+                let Some(entries) = selected else {
+                    return finish_empty(started);
+                };
+                if entries.is_empty() {
+                    return finish_empty(started);
+                }
+                let observed = observe_emit(ctx);
+                let owned = Arc::new(OwnedInv {
+                    bus: self.clone(),
+                    emitter: ctx.clone(),
+                    name: name.clone(),
+                    mode: Mode::Emit,
+                    payload,
+                    dispatch: self.dispatch_id(),
+                    origin: opts.origin,
+                });
+                state.next_emit += 1;
+                let seq = state.next_emit;
+                let queue = state
+                    .queues
+                    .entry(name.clone())
+                    .or_insert_with(KeyQueue::new)
+                    .clone();
+                let need_spawn = {
+                    let mut inner = queue.inner.lock().unwrap();
+                    let spawn = inner.push(
+                        QueuedEmit {
+                            seq,
+                            entries,
+                            batch: None,
+                            observed,
+                            owned,
+                            started,
+                        },
+                        Instant::now(),
+                    );
+                    self.core.active_backlogs.fetch_add(1, Ordering::Release);
+                    spawn
+                };
+                drop(state);
+                if need_spawn {
+                    emit_queue::spawn_worker(self.clone(), name, queue, ctx.handle().clone());
+                }
+                return Ok(());
+            }
+
+            drop(state);
+            #[cfg(feature = "testing")]
+            for hook in hooks {
+                hook(&name, &**payload.arc());
+            }
+            let Some(entries) = selected else {
+                return finish_empty(started);
+            };
+            if entries.is_empty() {
+                return finish_empty(started);
+            }
+            return self.enqueue_emit(ctx, name, payload, opts, entries, None, started);
         }
+
+        let mut entries = self.snapshot(ctx, &name, Mode::Emit, &**payload.arc(), &mut opts)?;
+        match opts.filter.take() {
+            Some(FilterSpec::Each(keep)) => match filter_each(entries, &*keep) {
+                Ok(kept) => entries = kept,
+                Err(error) => {
+                    report_filter(ctx, &name, error);
+                    return finish_empty(started);
+                }
+            },
+            Some(batch_filter) => batch = Some(batch_filter),
+            None => {}
+        }
+        if entries.is_empty() {
+            return finish_empty(started);
+        }
+        let entries = Selected::from_vec(entries);
+        self.enqueue_emit(ctx, name, payload, opts, entries, batch, started)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_emit(
+        &self,
+        ctx: &Ctx,
+        name: Arc<str>,
+        payload: Payload,
+        opts: Opts,
+        entries: Selected,
+        batch: Option<FilterSpec>,
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<(), Error> {
         let observed = observe_emit(ctx);
         let owned = Arc::new(OwnedInv {
             bus: self.clone(),
@@ -926,118 +963,35 @@ impl EventBus {
             dispatch: self.dispatch_id(),
             origin: opts.origin,
         });
-        let handle = ctx.handle().clone();
         let mut state = self.core.state.lock().unwrap();
         state.next_emit += 1;
         let seq = state.next_emit;
-        state
-            .backlog
+        let queue = state
+            .queues
             .entry(name.clone())
-            .or_default()
-            .insert(seq, Instant::now());
-        let ticket = Arc::new(EmitTicket {
-            bus: self.clone(),
-            name: name.clone(),
-            seq,
-        });
-        let (generation, prev) = match state.tails.remove(&name) {
-            Some(tail) => (tail.generation + 1, Some(tail.task)),
-            None => (0, None),
+            .or_insert_with(KeyQueue::new)
+            .clone();
+        let need_spawn = {
+            let mut inner = queue.inner.lock().unwrap();
+            let spawn = inner.push(
+                QueuedEmit {
+                    seq,
+                    entries,
+                    batch,
+                    observed,
+                    owned,
+                    started,
+                },
+                Instant::now(),
+            );
+            self.core.active_backlogs.fetch_add(1, Ordering::Release);
+            spawn
         };
-        let cleanup = TailCleanup {
-            bus: self.clone(),
-            name: name.clone(),
-            generation,
-        };
-        let spawn_handle = handle.clone();
-        SPAWNING_EMIT.with(|spawning| spawning.set(true));
-        let task = crate::sync::spawn(&handle, async move {
-            let _cleanup = cleanup;
-            if let Some(prev) = prev {
-                let _ = prev.join().await;
-            }
-            let entries = if batch.is_some() {
-                match filter_any(&owned.name, entries.to_vec(), batch).await {
-                    Ok(entries) => Selected::from_vec(entries),
-                    Err(error) => {
-                        report_filter(&owned.emitter, &owned.name, error);
-                        let _ = started.send(());
-                        return;
-                    }
-                }
-            } else {
-                entries
-            };
-            // The chains are turned into lists here, when the dispatch starts:
-            // a copy made when the emit was queued would hold the listeners of
-            // that moment, and N queued emits would hold them N times over.
-            let (before, after) = entries.chains();
-            // One count per owner for the synchronous calls here (#1125): it
-            // ends with the dispatch, no earlier than the calls it covers.
-            let listeners = before.len() + entries.base().len() + after.len();
-            let mut flight = DispatchFlight::new(owned.dispatch, listeners);
-
-            for entry in before.iter().chain(entries.base()).chain(after.iter()) {
-                // A synchronous listener runs here instead of through a future
-                // the emit polls to completion at once: building and polling
-                // that future was a fifth of what one call cost (#980).
-                if let Body::Sync(listener) = &entry.body {
-                    if !owned.bus.start(entry, &mut flight) {
-                        continue;
-                    }
-                    let inv = owned.inv();
-                    let result = if observed {
-                        run::call_sync_listener::<true>(entry, &**listener, &inv)
-                    } else {
-                        run::call_sync_listener::<false>(entry, &**listener, &inv)
-                    };
-                    if let Err(error) = result {
-                        run::report_listener(&owned.emitter, &owned.name, entry, error);
-                    }
-                    continue;
-                }
-                // A listener whose call may outlive this dispatch counts its
-                // own call, in the task it runs in.
-                let Some(call_flight) = owned.bus.start_alone(entry) else {
-                    continue;
-                };
-                let call: BoxFuture<'_, ()> = if observed {
-                    Box::pin(run::emit_call::<true>(
-                        owned.clone(),
-                        entry.clone(),
-                        call_flight,
-                        Some(ticket.clone()),
-                    ))
-                } else {
-                    Box::pin(run::emit_call::<false>(
-                        owned.clone(),
-                        entry.clone(),
-                        call_flight,
-                        Some(ticket.clone()),
-                    ))
-                };
-                if let Started::Pending(rest) = first_poll(call).await {
-                    crate::sync::spawn(&spawn_handle, rest);
-                }
-            }
-            drop(flight);
-            drop(ticket);
-            let _ = started.send(());
-        });
-        SPAWNING_EMIT.with(|spawning| spawning.set(false));
-        if DROPPED_INLINE.with(|dropped| dropped.replace(false)) {
-            // The runtime is shutting down: the task never runs. Its
-            // guards left the backlog record and the chain to this frame.
-            if let Some(list) = state.backlog.get_mut(&name) {
-                list.remove(&seq);
-                if list.is_empty() {
-                    state.backlog.remove(&name);
-                }
-            }
-            return Ok(receiver);
+        drop(state);
+        if need_spawn {
+            emit_queue::spawn_worker(self.clone(), name, queue, ctx.handle().clone());
         }
-        state.tails.insert(name, Tail { generation, task });
-        Ok(receiver)
+        Ok(())
     }
 
     pub(crate) fn parallel_erased<'a>(
@@ -1226,8 +1180,7 @@ impl EventBus {
             framework: true,
             ..Opts::default()
         };
-        self.emit_erased(ctx, key.checked_name()?, Payload::new(event), opts)
-            .map(drop)
+        self.emit_erased_detached(ctx, key.checked_name()?, Payload::new(event), opts)
     }
 
     // ── raw dispatch ─────────────────────────────────────────────
@@ -1385,7 +1338,7 @@ impl EventBus {
             drop(flight);
             match (call.mode, out) {
                 (Mode::Emit, Err(error)) => {
-                    report_listener(ctx, &call.name, &entry, error);
+                    run::report_listener(ctx, &call.name, &entry, error);
                     Ok(None)
                 }
                 (_, out) => out,
@@ -1553,6 +1506,8 @@ mod catalog_sync_tests {
     }
 }
 
+#[cfg(test)]
+mod emit_queue_tests;
 #[cfg(test)]
 mod prop_tests;
 #[cfg(test)]
