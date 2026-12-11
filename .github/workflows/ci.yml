@@ -898,7 +898,7 @@ jobs:
           RUTIS_CI_JOBS: ${{ runner.os == 'Linux' && vars.LINUX_CI_JOBS || vars.RUTIS_CI_JOBS }}
           RUTIS_TEST_TIME_SCALE: ${{ runner.os == 'Linux' && (vars.LINUX_TEST_TIME_SCALE || '3') || runner.os == 'macOS' && (vars.MACOS_TEST_TIME_SCALE || '3') || '' }}
         run: bash tools/ci-self-hosted.sh start
-      - uses: dtolnay/rust-toolchain@1.88
+      - uses: dtolnay/rust-toolchain@1.98
       # Self-hosted runners keep their target directory instead.
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
@@ -911,8 +911,8 @@ jobs:
           cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
           cache-dependency-path: node/rutis-runtime/package-lock.json
       - run: npm --prefix node/rutis-runtime ci
-      - name: cargo +1.88 check
-        run: cargo +1.88 check --workspace --exclude rutis-agent --exclude rutis-cli --locked
+      - name: cargo +1.98 check
+        run: cargo +1.98 check --workspace --exclude rutis-agent --exclude rutis-cli --locked
       - name: self-hosted runner, end
         if: always() && runner.environment == 'self-hosted'
         env:

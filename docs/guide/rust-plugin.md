@@ -1,6 +1,6 @@
 # 写一个 Rust 插件
 
-从起项目到测试、在一个宿主里运行，再到发布。需要 Rust 1.88 或更高。
+从起项目到测试、在一个宿主里运行，再到发布。需要 Rust 1.98 或更高。
 
 Rust 插件和其他语言的插件规则相同（见 [插件 API](plugin-api.md)），不同的是：**Rust 插件编进 Rust 宿主**，没有 `rutis-host new` 的模板和 `rutis-host dev`。插件是一个普通的 library crate，宿主把它加进依赖，在自己的代码里装上它（[在 Rust 应用里嵌入](rust-host.md)）。
 
