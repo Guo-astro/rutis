@@ -394,8 +394,7 @@ impl<'c> Target<'c> {
         let name = name_of(&*event, self.named.as_ref())?;
         self.ctx
             .events()
-            .emit_erased(self.ctx, name, Payload::new(event), self.opts())
-            .map(drop)
+            .emit_erased_detached(self.ctx, name, Payload::new(event), self.opts())
     }
 
     fn parallel<E: Event>(&self, event: Arc<E>) -> BoxFuture<'c, Result<(), Error>> {

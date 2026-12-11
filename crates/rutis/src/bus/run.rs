@@ -691,7 +691,7 @@ pub(crate) async fn emit_call<const METRICS: bool>(
     owned: Arc<OwnedInv>,
     entry: Arc<Entry>,
     flight: CallFlight,
-    ticket: Option<Arc<super::EmitTicket>>,
+    ticket: Option<Arc<super::emit_queue::EmitTicket>>,
 ) {
     let _flight = flight;
     let _ticket = ticket;
