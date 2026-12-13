@@ -30,6 +30,7 @@ Choose by what you want to do.
 | --- | --- |
 | Build rutis into my own Rust product and open it to plugins by other developers | [Build a host open to plugins](open-host.en.md) |
 | Embed a rutis host inside a Python, Bun, or Node application via `librutis_ffi` | [Embed a host in Python, Bun, and Node](embedded-host-js-py.en.md) |
+| Embed a rutis host inside a Go, Swift 6, or Kotlin application via `librutis_ffi` | [Embed a host in Go, Swift 6, and Kotlin](embedded-host-native.en.md) |
 
 ## Reference
 
