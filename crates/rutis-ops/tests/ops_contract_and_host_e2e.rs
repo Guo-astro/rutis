@@ -686,3 +686,107 @@ async fn host_e2e_local_runtime_native_service_injection_watch_and_lifecycle() {
     .unwrap();
     assert_eq!(shutdown_res["clean"], true);
 }
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: signal 0 only checks process existence without delivering a signal.
+    unsafe { kill(pid as i32, 0) == 0 }
+}
+
+fn find_program(names: &[&str]) -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for name in names {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drop_host_handle_without_shutdown_terminates_runtime_processes() {
+    let Some(bun_bin) = find_program(&["bun", "bun.exe"]) else {
+        return;
+    };
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repo root");
+    let bun_runtime = repo_root.join("bun/rutis-bun");
+    let tmp = std::env::temp_dir().join(format!("rutis-ops-drop-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    let dispatcher = Dispatcher::new();
+    let owner = Owner::DEFAULT;
+    let started = dispatcher
+        .start_host_with_extra(
+            owner,
+            serde_json::from_value(json!({
+                "config": {
+                    "id": "ops-drop-reap",
+                    "runtimes": {
+                        "bun": {
+                            "project": tmp.to_string_lossy(),
+                            "runtime": bun_runtime.to_string_lossy(),
+                            "program": bun_bin.to_string_lossy(),
+                        }
+                    }
+                }
+            }))
+            .expect("HostStartRequest"),
+            HostStartExtra::default(),
+        )
+        .await
+        .expect("start host with bun runtime");
+    let host_handle = started.host;
+
+    dispatcher
+        .call(
+            owner,
+            host_handle,
+            "host.waitReady",
+            r#"{"timeoutMs":15000}"#,
+            None,
+        )
+        .await
+        .expect("host.waitReady");
+
+    let status_val: serde_json::Value = serde_json::from_str(
+        &dispatcher
+            .call(owner, host_handle, "host.status", "{}", None)
+            .await
+            .expect("host.status"),
+    )
+    .unwrap();
+    let pid = status_val["runtimes"]
+        .as_array()
+        .expect("runtimes array")
+        .iter()
+        .find(|rt| rt["name"] == "bun")
+        .and_then(|rt| rt["pid"].as_u64())
+        .expect("live bun runtime pid") as u32;
+
+    #[cfg(unix)]
+    assert!(
+        process_alive(pid),
+        "bun runtime pid {pid} should be running before drop"
+    );
+
+    // Drop host handle WITHOUT calling host.shutdown: Drop must shut down and reap the subprocess.
+    let dropped = dispatcher.registry().drop_handle(owner, host_handle);
+    drop(dropped);
+
+    #[cfg(unix)]
+    assert!(
+        !process_alive(pid),
+        "bun runtime pid {pid} must exit when host handle is dropped without shutdown"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

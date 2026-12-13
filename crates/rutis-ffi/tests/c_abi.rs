@@ -516,3 +516,85 @@ fn stream_c_abi_delivers_watch_events_and_single_terminal_end_frame() {
         rutis_drop(host);
     }
 }
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: signal 0 only checks process existence without delivering a signal.
+    unsafe { kill(pid as i32, 0) == 0 }
+}
+
+fn find_program(names: &[&str]) -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for name in names {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn rutis_drop_without_shutdown_terminates_runtime_processes() {
+    let Some(bun_bin) = find_program(&["bun", "bun.exe"]) else {
+        return;
+    };
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repo root");
+    let bun_runtime = repo_root.join("bun/rutis-bun");
+    let tmp = std::env::temp_dir().join(format!("rutis-ffi-drop-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    let req = serde_json::json!({
+        "config": {
+            "id": "ffi-drop-reap",
+            "runtimes": {
+                "bun": {
+                    "project": tmp.to_string_lossy(),
+                    "runtime": bun_runtime.to_string_lossy(),
+                    "program": bun_bin.to_string_lossy(),
+                }
+            }
+        }
+    })
+    .to_string();
+
+    unsafe {
+        let started = call_json(0, "host.start", &req);
+        let host: u64 = started["host"].as_str().unwrap().parse().unwrap();
+        let _ = call_json(host, "host.waitReady", r#"{"timeoutMs":15000}"#);
+
+        let status = call_json(host, "host.status", "{}");
+        let pid = status["runtimes"]
+            .as_array()
+            .expect("runtimes array")
+            .iter()
+            .find(|rt| rt["name"] == "bun")
+            .and_then(|rt| rt["pid"].as_u64())
+            .expect("live bun runtime pid") as u32;
+
+        #[cfg(unix)]
+        assert!(
+            process_alive(pid),
+            "bun runtime pid {pid} should be running before rutis_drop"
+        );
+
+        // Release handle directly via rutis_drop without calling host.shutdown.
+        rutis_drop(host);
+
+        #[cfg(unix)]
+        assert!(
+            !process_alive(pid),
+            "bun runtime pid {pid} must exit after rutis_drop without host.shutdown"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

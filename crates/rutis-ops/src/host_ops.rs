@@ -2,6 +2,7 @@
 //! shutdown.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,15 +33,18 @@ pub struct HostStartExtra {
     pub builtins: Option<RegisterBuiltins>,
 }
 
+const DEFAULT_DROP_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Embedded `rutis_host::Host` instance managed behind a `HandleKind::Host`
 /// handle.
 pub struct ManagedHost {
-    pub(crate) host: AsyncMutex<Host>,
+    pub(crate) host: Arc<AsyncMutex<Host>>,
     pub(crate) root: Ctx,
     pub(crate) loader: Loader,
     pub(crate) rows_file: Option<Arc<RowsFile>>,
     errors: broadcast::Sender<String>,
     fast: FastHostTable,
+    shutdown_done: AtomicBool,
 }
 
 impl std::fmt::Debug for ManagedHost {
@@ -133,12 +137,13 @@ impl ManagedHost {
         let loader = host.loader.clone();
 
         let managed = Arc::new(Self {
-            host: AsyncMutex::new(host),
+            host: Arc::new(AsyncMutex::new(host)),
             root,
             loader,
             rows_file,
             errors: err_tx,
             fast: FastHostTable::new(),
+            shutdown_done: AtomicBool::new(false),
         });
         let host_id = registry.insert(owner, Entry::Host(managed));
 
@@ -301,13 +306,19 @@ impl ManagedHost {
         if let Err(why) = guard.shut_down(deadline).await {
             unfinished = Some(why.to_string());
             if req.kill_processes {
-                guard.kill_processes().await;
+                guard.kill_own_processes().await;
             }
-        } else if let Err(why) = guard.processes_exit(rutis_host::host::PROCESS_EXIT).await {
+        } else if let Err(why) = guard
+            .own_processes_exit(rutis_host::host::PROCESS_EXIT)
+            .await
+        {
             unfinished = Some(why.to_string());
             if req.kill_processes {
-                guard.kill_processes().await;
+                guard.kill_own_processes().await;
             }
+        }
+        if unfinished.is_none() || req.kill_processes {
+            self.shutdown_done.store(true, Ordering::Release);
         }
         let (still_running, waiting) = guard.still_running();
         Ok(HostShutdownResponse {
@@ -316,6 +327,24 @@ impl ManagedHost {
             still_running,
             waiting,
         })
+    }
+
+    pub fn is_shut_down(&self) -> bool {
+        self.shutdown_done.load(Ordering::Acquire)
+    }
+
+    /// Idempotently shut down this host and terminate its runtime processes
+    /// before its handle is released.
+    pub async fn shutdown_for_drop(&self) {
+        if self.shutdown_done.load(Ordering::Acquire) {
+            return;
+        }
+        let guard = self.host.lock().await;
+        if self.shutdown_done.load(Ordering::Acquire) {
+            return;
+        }
+        shutdown_and_reap(&guard).await;
+        self.shutdown_done.store(true, Ordering::Release);
     }
 
     pub fn on_sync_fast(&self, event: &str, cb: FastEventCallback) -> Result<u64, OpsError> {
@@ -354,5 +383,41 @@ impl ManagedHost {
         payload: &[u8],
     ) -> Result<Vec<u8>, OpsError> {
         self.fast.call_service(&self.root, name, method, payload)
+    }
+}
+
+async fn shutdown_and_reap(host: &Host) {
+    let clean = host.shut_down(DEFAULT_DROP_SHUTDOWN_DEADLINE).await.is_ok()
+        && host
+            .own_processes_exit(rutis_host::host::PROCESS_EXIT)
+            .await
+            .is_ok();
+    if !clean {
+        host.kill_own_processes().await;
+    }
+}
+
+impl Drop for ManagedHost {
+    fn drop(&mut self) {
+        if self.shutdown_done.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let host = self.host.clone();
+        let rt = self.root.handle().clone();
+        let fut = async move {
+            let guard = host.lock().await;
+            shutdown_and_reap(&guard).await;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Err(_) => rt.block_on(fut),
+            Ok(_) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread => {
+                rt.spawn(fut);
+            }
+            Ok(_) => {
+                std::thread::scope(|scope| {
+                    let _ = scope.spawn(|| rt.block_on(fut)).join();
+                });
+            }
+        }
     }
 }

@@ -16,7 +16,7 @@ use rutis_ops::channel::timeout_err;
 use rutis_ops::dispatch::Dispatcher;
 use rutis_ops::envelope::{codes, OpsError};
 use rutis_ops::frame::FrameStream;
-use rutis_ops::handle::{HandleId, Owner};
+use rutis_ops::handle::{Entry, HandleId, Owner};
 use rutis_ops::manifest::manifest_json;
 use rutis_ops::op::ABI_VERSION;
 use tokio::runtime::Runtime;
@@ -282,13 +282,22 @@ pub extern "C" fn rutis_abort(abort_handle: u64) {
 }
 
 /// Idempotently release any owned handle (`Host`, `Channel`, or `Abort`).
+///
+/// Dropping a `Host` handle whose `host.shutdown` has not yet completed
+/// synchronously shuts the host down and terminates its runtime processes
+/// before returning so child processes are never leaked.
 #[no_mangle]
 pub extern "C" fn rutis_drop(handle: u64) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _enter = runtime().enter();
         let entry = dispatcher()
             .registry()
             .drop_handle(Owner::DEFAULT, HandleId(handle));
+        if let Some(Entry::Host(host)) = &entry {
+            if !host.is_shut_down() {
+                block_on_ffi(host.shutdown_for_drop());
+            }
+        }
+        let _enter = runtime().enter();
         drop(entry);
     }));
 }

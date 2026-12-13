@@ -810,6 +810,40 @@ impl Host {
         }
     }
 
+    /// Wait up to `time` for this host's own runtime processes (and no other
+    /// host's in the same process) to exit and be reaped.
+    pub async fn own_processes_exit(&self, time: Duration) -> Result<(), Unfinished> {
+        let ended = async {
+            for (_, processes) in &self.processes {
+                processes.ended().await;
+            }
+        };
+        tokio::time::timeout(time, ended)
+            .await
+            .map_err(|_| Unfinished::Processes(format!("{}s passed", time.as_secs_f64())))
+    }
+
+    /// Kill only this host's own runtime processes and wait up to
+    /// [`KILLED_EXIT`] for them to exit.
+    pub async fn kill_own_processes(&self) {
+        for (_, processes) in &self.processes {
+            processes.kill();
+        }
+        let ended = async {
+            for (_, processes) in &self.processes {
+                processes.ended().await;
+            }
+        };
+        if tokio::time::timeout(KILLED_EXIT, ended).await.is_err() {
+            let left: Vec<u32> = self
+                .processes
+                .iter()
+                .filter_map(|(_, processes)| processes.pid())
+                .collect();
+            errln!("rutis-host: processes {left:?} did not end when killed");
+        }
+    }
+
     /// For each row, the other rows whose services it uses now, as rutis
     /// resolved them: a service its fiber (or a fiber under it) depends on,
     /// provided by another row's fiber (or one under it). A dependency

@@ -145,6 +145,7 @@ char *rutis_call(
 - **回调返回给 Rust**：在 `RutisFastEventCb` 或 `RutisFastServiceCb` 内返回字节结果时，必须调用 `rutis_bytes_alloc(len)` 或指针版 `rutis_bytes_alloc_into(len, out_result)` 分配缓冲区、写入数据、赋值给 `*out_result` 并返回 `RUTIS_FAST_OK (0)`。回调返回后所有权移交 `rutis-ffi`，回调不得再释放。若返回 `RUTIS_FAST_NO_RESULT (1)` 或负值错误码，请勿写入 `*out_result`（即使误写，`rutis-ffi` 也会释放以防泄漏）。
 - **借用输入**：传给回调的 `payload`、`method`、`frame_json` 指针仅在回调执行期间有效；`userdata` 须在监听器或服务注销前保持有效。
 - **运行时线程与重入**：`rutis-ffi` 内部共享一个多线程 Tokio 运行时。`rutis_fast_bail_into` 与命中 `FastHostService` 的 `rutis_fast_service_call_into` 均在调用方线程上同步执行回调；`rutis_fast_off` 在回调中重入安全（若清理 Future 处于 `Poll::Pending`，交由后台运行时完成）；`rutis_call`、`rutis_stream_next` 与 `rutis_stream` 会检测当前线程是否已处于 Tokio 上下文，避免嵌套 `block_on` panic；所有导出函数均捕获 panic 并转换为 `RUTIS_ERR_INTERNAL_PANIC (5001)`。
+- **Host 句柄生命周期（`host.shutdown` 与 `rutis_drop`）**：常规退场建议先调用 `host.shutdown`（可自定义 `deadlineMs`、选择是否 `killProcesses`，并检查返回的 `clean` / `stillRunning`），再调用 `rutis_drop(host)` 释放句柄。若调用方或语言侧 GC/finalizer 未调用 `host.shutdown` 即直接执行 `rutis_drop(host)`（或 Rust 侧直接释放最后的 `ManagedHost`），`rutis_drop` / `ManagedHost::drop` 会自动同步关停该宿主（5 秒清理超时 + `own_processes_exit` + 超时则仅终止该宿主自身的子进程 `kill_own_processes`），确保不会遗留孤儿运行时进程，也不影响同进程内其他宿主实例。
 
 ---
 
