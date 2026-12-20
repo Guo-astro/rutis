@@ -90,9 +90,9 @@ lib_name() {
 std_dylib() {
   local files
   if test "$dylib_os" = windows; then
-    # The same file is also in lib/rustlib/<target>/lib; bin is what rustup
-    # puts on PATH.
-    files=("$(cygpath -u "$(rustc --print sysroot)")"/bin/std-*.dll)
+    # lib/rustlib/<target>/lib: since Rust 1.100 the rustc component no
+    # longer ships a copy in the sysroot's bin, so that is the only place.
+    files=("$(cygpath -u "$(rustc --print target-libdir)")"/std-*.dll)
   else
     files=("$(rustc --print target-libdir)"/libstd-*."$dylib_ext")
   fi
