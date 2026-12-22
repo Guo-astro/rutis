@@ -100,6 +100,10 @@ cargo run -p rutis-bridge --features websocket --example smoke -- \
 
 在 [RC 跟踪](https://github.com/arcships/rutis/issues/1475)中记录五种角色从发布包试用的结果、剩余兼容例外，以及维护者是否进入 RC 的决定。
 
+## 0.26.0
+
+0.26.0 是 0.25.2 之后的次版本：可选的进程内观测、`rutis-ops` / `rutis-ffi` 与六种语言的嵌入式 Host SDK、事件与注册表热路径的性能改造；Rust 最低版本升到 1.98。升级基线为正式版 0.25.2。包、安装与正式 tag 的验证结果归 [#1518](https://github.com/arcships/rutis/issues/1518)。[发布说明](releases/0.26.0.md) · [迁移到 0.26](migration-0.26.md)
+
 ## 0.25.2
 
 0.25.2 补丁交付 Swift 和 Kotlin 的停机修复。升级基线为正式版 0.25.1。包、安装与正式 tag 的验证结果归 [#1494](https://github.com/arcships/rutis/issues/1494)。[发布说明](releases/0.25.2.md)

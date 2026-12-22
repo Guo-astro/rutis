@@ -7,7 +7,7 @@ Rust 宿主和 `rutis-host` 可以打开进程内观测，回答“哪个 Rutis 
 ### Rust 宿主
 
 ```toml
-rutis = { version = "0.25", features = ["observability"] }
+rutis = { version = "0.26", features = ["observability"] }
 ```
 
 创建 root 时指定模式：

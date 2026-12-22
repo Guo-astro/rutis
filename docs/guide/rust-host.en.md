@@ -8,10 +8,10 @@ This is the API reference. To build a host open to plugins from the start, follo
 
 ```toml
 [dependencies]
-rutis = "0.25"
-rutis-loader = { version = "0.25", features = ["node"] }
-rutis-bridge = { version = "0.25", features = ["websocket"] }
-rutis-host = "0.25"                # connect::SpawnPlugin and languages start the local language runtimes
+rutis = "0.26"
+rutis-loader = { version = "0.26", features = ["node"] }
+rutis-bridge = { version = "0.26", features = ["websocket"] }
+rutis-host = "0.26"                # connect::SpawnPlugin and languages start the local language runtimes
 schemars = "1"                     # the config types Builtins::register decodes derive schemars::JsonSchema
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

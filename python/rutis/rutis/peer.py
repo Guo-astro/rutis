@@ -62,7 +62,7 @@ CAPABILITIES = [
     "events-batch",
     *_values.CAPABILITIES,
 ]
-IMPLEMENTATION = {"name": "rutis", "version": "0.25.2"}
+IMPLEMENTATION = {"name": "rutis", "version": "0.26.0"}
 
 
 def version_mismatch(far, local: int, implementation) -> str:
