@@ -44,7 +44,7 @@ jobs:
   # run every night (#576, #1375): the five-platform package installs, the
   # Windows dylib tests, the TLA+ specs (`specs/**` only) and the two-runner
   # SDK reproducibility. Monday's run (UTC, 03:00 Tuesday in Beijing) runs
-  # install, dylib-windows, sdk-repro, cordis-latest, fuzz, 3-platform
+  # install, dylib-windows, sdk-repro-macos, cordis-latest, fuzz, 3-platform
   # soak-host, and every placement of the event conformance suite (ordinary
   # nights run sampled placements and Linux-only soak-host).
   plan:

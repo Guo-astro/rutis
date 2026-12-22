@@ -6,7 +6,7 @@
 
 ## 1. 规则
 
-1. PR 只运行和这次改动有关的任务；发布前运行全部任务；每晚运行全部 `ci.yml` 与降载 `stress.yml`，打包安装、Windows dylib、`specs`、`sdk-repro`、Fuzz、三平台宿主浸泡、`cordis-latest` 和全量 events 只按改动或每周一跑（§2）；跨版本相遇固定在发布门。合并到 main 不运行检查。
+1. PR 只运行和这次改动有关的任务；发布前运行全部任务；每晚运行全部 `ci.yml` 与降载 `stress.yml`，打包安装、Windows dylib、`specs`、`sdk-repro-macos`、Fuzz、三平台宿主浸泡、`cordis-latest` 和全量 events 只按改动或每周一跑（§2）；跨版本相遇固定在发布门。合并到 main 不运行检查。
 2. PR 推了新提交，旧的那次运行自动取消；每晚的运行和手动运行不取消。
 3. 合并只看一个检查：`ci-ok`。
 4. macOS 机器少，一次运行尽量只占一个 macOS 任务。
@@ -20,7 +20,7 @@
 | workflow | 什么时候运行 | 做什么 |
 | --- | --- | --- |
 | `ci.yml` | 每个 PR；每晚由 `nightly.yml` 调用（`all=true`）；发布门里由 `release.yml` 调用（`all=true`）；手动（任何分支，`all` 默认打开） | 测试和检查（下文） |
-| `nightly.yml` | 每天 UTC 19:00，main 有新提交时；手动（`force`：没有新提交也跑） | 调用 `ci.yml`（`all=true`）和 `stress.yml`（普通晚传 `weekly=false`，周一传 `weekly=true`）；每周一（`weekly`）额外跑最新已发布 Cordis 插件检查（`cordis-latest`，只报告）、`fuzz`、三平台 `soak-host`；按改动或周一调用五平台 `install.yml`、`dylib-windows.yml`、`sdk-repro`；`specs` 仅在改了 `specs/**` 时跑；`netem.yml` 暂停；失败时开问题单（下文、§7） |
+| `nightly.yml` | 每天 UTC 19:00，main 有新提交时；手动（`force`：没有新提交也跑） | 调用 `ci.yml`（`all=true`）和 `stress.yml`（普通晚传 `weekly=false`，周一传 `weekly=true`）；每周一（`weekly`）额外跑最新已发布 Cordis 插件检查（`cordis-latest`，只报告）、`fuzz`、三平台 `soak-host`；按改动或周一调用五平台 `install.yml`、`dylib-windows.yml`、`sdk-repro-macos`；`specs` 仅在改了 `specs/**` 时跑；`netem.yml` 暂停；失败时开问题单（下文、§7） |
 | `dylib-windows.yml` | 每晚由 `nightly.yml` 按 dylib 路径或周一调用；发布门里由 `release.yml` 调用（打 `v*` tag 不再单独触发）；手动 | Windows 上的 dylib 测试 |
 | `stress.yml` | 每晚由 `nightly.yml` 调用；手动 | 重复运行内核测试和多进程测试（默认 5 轮）；网络短浸泡（默认 300s）；实例的资源基线（#979）与 CPU 基线（#980）；四个 crate 的 68 个 shuttle 模型（默认 100,000 次迭代）；Linux 宿主浸泡 S8（普通晚 20 分钟；周一与手动扩展到三平台 30 分钟并运行 9 个模糊测试目标各 600s）（下文） |
 | `netem.yml` | 暂停：每晚不再调用；手动 | S5 的容器版（风险 E12，#341）：两个 Docker 容器，非 loopback 地址 + TLS，netem 延迟、丢包、断网（下文） |
@@ -38,7 +38,7 @@
 - 内容：调用 `ci.yml`（`all=true`，全部任务）与 `stress.yml`（普通晚传 `weekly=false`、`host_soak_secs=1200`；周一传 `weekly=true`、`host_soak_secs=1800`）。`plan` 用 `git diff` 看上一次成功的每晚运行到这次改了哪些文件，决定另外几项（`plan` 和 `report` 只用 `curl`、`jq`、`git`，不用 `gh`：带 `ubuntu-24.04` 标签的自托管 Linux runner 也会接这两个任务，上面没有 `gh`）：
   - `install.yml`（构建这次提交的包，五个平台安装运行；`darwin-arm64` 在自托管 macOS 上，其他格子用 GitHub 的干净机器）：在改了打包相关路径（`scripts/train.mjs`、`**/pyproject.toml`、`**/package.json`、`crates/*/Cargo.toml`、`node/rutis-host/scripts/**`）或周一时跑五平台，发布门 `release.yml` 始终跑全量五平台安装（#1375）；
   - `dylib-windows.yml`：改了 dylib 相关路径或周一时跑；
-  - `ci.yml` 的 `specs`：只在改了 `specs/**` 时跑（周一也不例外，#1372）；`sdk-repro`：只有改了 SDK 可复现相关路径或周一才跑；
+  - `ci.yml` 的 `specs`：只在改了 `specs/**` 时跑（周一也不例外，#1372）；`sdk-repro-macos`：只有改了 SDK 可复现相关路径或周一才跑；
   - `cordis-latest`、`stress.yml` 的 `fuzz` 与 macOS/Windows `soak-host`：移至周一分支（`weekly=true`）与手动触发（#1375）；
   - `stress.yml` 的 `events-all`：每晚抽样（`RUTIS_EVENTS_PLACEMENTS=sampled`）；`all` 只作为手动发布/深度检查，不再进入常驻 nightly（#1421）。它的 `X`（发事件的插件语言）只有 `node`、`node-leaf`、`bun`、`python`、`go`：Swift 的插件只在 macOS 上构建，进不了这个 `ubuntu-24.04` 矩阵；Kotlin 要在每个分片装 JDK 17 并先构建 `:rutis-conformance:fatJar`。两者的 `X` 放置由 `ci.yml` 的 `runtimes-swift`、`runtimes-kotlin` 任务跑（写定的放置，完整运行时抽样），`events-all` 不加这两列（#624）。
 
@@ -94,7 +94,7 @@
 
 ## 4. 每个任务
 
-“PR 上”一列是这个任务在 PR 上什么时候运行、运行哪些内容；完整运行中（手动运行、发布门，以及打开 `all` 的 PR）每个任务都运行，内容是全量的。每晚的运行按 §2 跳过少数重检查（`install`、`dylib-windows`、`specs`、`sdk-repro`）或缩小 events 的放置。
+“PR 上”一列是这个任务在 PR 上什么时候运行、运行哪些内容；完整运行中（手动运行、发布门，以及打开 `all` 的 PR）每个任务都运行，内容是全量的。每晚的运行按 §2 跳过少数重检查（`install`、`dylib-windows`、`specs`、`sdk-repro-macos`）或缩小 events 的放置。
 
 | 任务 | 机器 | PR 上 | 完整运行多做的 | 内容 |
 | --- | --- | --- | --- | --- |
@@ -118,7 +118,7 @@
 | `dylib-linux-repro` | Linux | `repro` | 整个任务 | SDK 可复现构建（在一台机器上用两个目录各构建一次） |
 | `dylib-macos` | macOS（自托管，§10） | `dylib` | 可复现构建一步 | 同样的 dylib 测试，在一个任务里依次跑，共用一次构建的 bundle；可复现构建这一步只在 `repro` 打开时跑 |
 | `release-dry-run` | Linux | `packaging` | 整个任务 | 发布要用的包能构建（crate、npm 包、Python 包）。各平台的二进制和 wheel 由 `install.yml` 在每晚和发布前构建并安装（§2），PR 上不跑 |
-| `sdk-repro`、`sdk-repro-macos` 及比对 | Linux、macOS（自托管，§10） | 完整运行里由 `sdk-repro` 开关决定（nightly 只在 SDK 可复现相关路径改动或每周一跑） | 整个任务 | 在两台机器上分别构建 SDK，比较结果是否相同（两个比对任务在 Linux 上跑，不占 macOS 槽位） |
+| `sdk-repro-macos`、`sdk-repro-macos-compare` | macOS（自托管，§10）、Linux | 完整运行里由 `sdk-repro` 开关决定（nightly 只在 SDK 可复现相关路径改动或每周一跑） | 整个任务 | 在两个 macOS runner 上分别构建 SDK，比较结果是否相同（比对任务在 Linux 上跑，不占 macOS 槽位）。Linux 不做跨 runner 的字节比对：runner 池混用不同镜像，系统链接器构建出的 SDK 字节不同（#1513），Linux 的路径可复现在 `dylib-linux-repro` |
 | `specs` | Linux | `specs` | — | TLA+ 设计模型（`specs/`，质量标准 §11.2）：每个模型一项（矩阵），装 Java 21 和固定版本、校验过 sha256 的 `tla2tools.jar`（v1.7.4），运行模型目录下的 `run.sh`，每个配置的结果（通过、死锁、某个不变式或活性被违反）与 `expected.txt` 比较。失败时上传 TLC 日志（含反例）为 artifact `tlc-<模型>`。`cross-runtime-sync` 约 1 分钟，`remote-lease` 约 2–3 分钟，`event-close` 约 30 秒，`row-lifecycle` 约 10 秒，`call-lifecycle` 约 5 秒（16 核；GitHub 的 4 核机器上估计 5–8 分钟） |
 | `ci-ok` | Linux | 总是 | — | 汇总（§5） |
 
@@ -312,7 +312,7 @@ CI 慢下来，通常是一项一项加检查加出来的。新增检查（新�
 
 ## 10. 自托管的 macOS runner
 
-`ci.yml` 的 `dylib-macos`、`sdk-repro-macos`、`runtimes-swift`、`runtimes-go`/`runtimes-bun` 在完整运行时的 macOS 矩阵项，以及 `install.yml` 在每晚运行中的 `darwin-arm64`，按仓库变量 `MACOS_RUNNER` 决定跑在自托管 macOS runner 还是 GitHub 的 `macos-15` 上；`network-macos` 按 `NETWORK_MACOS_RUNNER` 决定。**所有与操作系统无关的任务**（`js-py`、`msrv`、`checks`、`release-dry-run`、`semver-rutis` 与两个 SDK 比对任务）统一留在 Linux（`LINUX_RUNNER`，§11），避免占满稀缺的 macOS 并发槽位造成排队（#1375）。其余任务仍用 GitHub 的 runner：`darwin-x64`（要 Intel 的 `macos-15-intel`）、`package.yml` 的 macOS 构建（发布用的文件）、`release.yml` 调用 `install.yml` 时和手动运行 `install.yml` 时的 `darwin-arm64`（发布前的检查用 `macos-15`）；Linux 和 Windows 的任务见 §11。
+`ci.yml` 的 `dylib-macos`、`sdk-repro-macos`、`runtimes-swift`、`runtimes-go`/`runtimes-bun` 在完整运行时的 macOS 矩阵项，以及 `install.yml` 在每晚运行中的 `darwin-arm64`，按仓库变量 `MACOS_RUNNER` 决定跑在自托管 macOS runner 还是 GitHub 的 `macos-15` 上；`network-macos` 按 `NETWORK_MACOS_RUNNER` 决定。**所有与操作系统无关的任务**（`js-py`、`msrv`、`checks`、`release-dry-run`、`semver-rutis` 与 `sdk-repro-macos-compare`）统一留在 Linux（`LINUX_RUNNER`，§11），避免占满稀缺的 macOS 并发槽位造成排队（#1375）。其余任务仍用 GitHub 的 runner：`darwin-x64`（要 Intel 的 `macos-15-intel`）、`package.yml` 的 macOS 构建（发布用的文件）、`release.yml` 调用 `install.yml` 时和手动运行 `install.yml` 时的 `darwin-arm64`（发布前的检查用 `macos-15`）；Linux 和 Windows 的任务见 §11。
 
 **切回 GitHub 的 runner，不用改代码**：仓库变量 `MACOS_RUNNER`（Settings → Secrets and variables → Actions → Variables）是 `runs-on` 的 JSON 值，没设置时为 `["self-hosted","macOS","ARM64"]`。设成 `"macos-15"`（带引号）就全部回到 GitHub 的 macOS；删掉变量就回到自托管。`gh variable set MACOS_RUNNER --body '"macos-15"'`。调度任务用另一个变量 `GATE_RUNNER`：没设置时是 GitHub 的 `ubuntu-24.04`，要让它们回到自托管的 Mac 就设成 `'["self-hosted","macOS","ARM64"]'`。
 
@@ -341,7 +341,7 @@ CI 慢下来，通常是一项一项加检查加出来的。新增检查（新�
 
 ## 11. 自托管的 Linux runner
 
-`ci.yml` 的 Linux 任务（`rust`、`rust-runtimes`、`e2e`、`js-py`、`links`、`lint`、`public-api`、`msrv`、`checks`、`release-dry-run`、`semver-rutis`、`runtimes-kotlin`、`runtimes-go`/`runtimes-bun` 的 Linux 矩阵项、`dylib-linux-*`、`sdk-repro` 与两个比对任务、`specs`）由仓库变量 `LINUX_RUNNER`（`runs-on` 的 JSON 值）决定跑在哪里：没设置时是 GitHub 的 `"ubuntu-24.04"`，设成 `["self-hosted","Linux"]` 就跑在组织的自托管 Linux runner 上；删掉变量就回到 GitHub。`package.yml`（要 Docker 容器）、`install.yml`、`stress.yml` 等其他工作流不受影响，只有 `stress.yml` 的 `shuttle`、`fuzz` 和 `soak-host` 的 Linux 项、`nightly.yml` 的 `cordis-latest` 也按这个变量（`soak-host` 的 macOS 项按 `MACOS_RUNNER`，Windows 项按 `WINDOWS_RUNNER`）。
+`ci.yml` 的 Linux 任务（`rust`、`rust-runtimes`、`e2e`、`js-py`、`links`、`lint`、`public-api`、`msrv`、`checks`、`release-dry-run`、`semver-rutis`、`runtimes-kotlin`、`runtimes-go`/`runtimes-bun` 的 Linux 矩阵项、`dylib-linux-*`、`sdk-repro-macos-compare`、`specs`）由仓库变量 `LINUX_RUNNER`（`runs-on` 的 JSON 值）决定跑在哪里：没设置时是 GitHub 的 `"ubuntu-24.04"`，设成 `["self-hosted","Linux"]` 就跑在组织的自托管 Linux runner 上；删掉变量就回到 GitHub。`package.yml`（要 Docker 容器）、`install.yml`、`stress.yml` 等其他工作流不受影响，只有 `stress.yml` 的 `shuttle`、`fuzz` 和 `soak-host` 的 Linux 项、`nightly.yml` 的 `cordis-latest` 也按这个变量（`soak-host` 的 macOS 项按 `MACOS_RUNNER`，Windows 项按 `WINDOWS_RUNNER`）。
 
 这些 runner 是同一台机器（32 核、60 GB 内存）上的 4 个 Docker 容器，每个容器一个 runner，用户 `runner`，有免密 sudo，自带 Rust、Node、Go、Python，没有 `lsof`、Docker 和 Bun（Bun 由 `setup-bun` 装）。任务开头和结尾同样运行 `tools/ci-self-hosted.sh`（见上一节），区别是：
 

@@ -157,7 +157,7 @@ E5 answers the main SDK design V2 question: under `RTLD_LOCAL` and two-level nam
 
 - **SDK upgrade.** Both section names (§3.1) and build.rs-injected linker arguments (§3.3) change the SDK, so the Linux SDK hash changes and Linux plugins must be rebuilt, as required by SDK design §10.2 item 4. P3–P6 already changed `export_plugin!` (adding `rutis_plugin_config_schema`), while `rutis-sdk` remains 0.4.0. Make one minor release and update hard-coded `version = "0.4.0"` in `rutis-dylib` and `rutis-cli` too.
 - **macOS build data is diagnostic only; exclude it from L1.** Artifact bytes also depend on deployment target (`minos`), MacOSX SDK version, and linker version, recorded in `LC_BUILD_VERSION` (e.g. `minos 11.0 / sdk 26.5 / ld 1267.0`). The packager reads these three values into `sdk.toml` and plugin manifest `[build]` for diagnosing L2 mismatch. Do not put them in `SDK_ID`: SDK design §5.2 says L1 includes only ABI-affecting inputs, and `ld -v` in build.rs may not be the linker rustc actually invokes. Set `MACOSX_DEPLOYMENT_TARGET` explicitly in release scripts (recommend 13.0) and pin Xcode with `xcode-select` in CI.
-- **Cross-machine reproducibility (macOS portion of V1).** E6 covers only one machine. Add two macos-15 runners to the `sdk-repro` matrix with different source, target, and Cargo home paths; build against the host anchor (prerequisite 2) and compare SDK hashes. Different Xcode versions may produce different hashes; the diagnostics above explain this.
+- **Cross-machine reproducibility (macOS portion of V1).** E6 covers only one machine. Add two macos-15 runners to the `sdk-repro-macos` matrix with different source, target, and Cargo home paths; build against the host anchor (prerequisite 2) and compare SDK hashes. Different Xcode versions may produce different hashes; the diagnostics above explain this. Linux has no cross-runner byte comparison: its runner pool mixes GitHub-hosted and self-hosted images whose system linkers / dynamic libstd produce different `librutis_sdk.so` bytes for the same commit ([#1513](https://github.com/arcships/rutis/issues/1513)); the Linux path check stays on one machine in `dylib-linux-repro` (two source / target directories).
 - **Debug info.** macOS debug maps (OSO stabs) record absolute `.o` paths, which `--remap-path-prefix` cannot fix. This is currently harmless because Cargo's default release profile is `debug = 0`, `strip = "debuginfo"`, and the repository does not explicitly declare `[profile.release]`. Declare both settings and have reproducibility tests assert there are no OSO entries in the SDK, so enabling line tables cannot silently break reproducibility.
 
 ### 3.7 Packaging and tests
@@ -213,7 +213,7 @@ A downloaded plugin has quarantine; its author must notarize it, or the user mus
 | Version replacement and consumer reload | `test-dylib.sh` (§3.7) |
 | Reject wrong identity before initializer code | §3.1 + bad-boot test; add wrong dependency (§3.3) |
 | Refuse startup if host, SDK, or libstd was modified | `test-dylib-launcher.sh`; add DYLD_* test (§3.4) |
-| Reproducible SDK bytes | Fixed `test-dylib-repro.sh` (prerequisite 2) + cross-runner CI comparison (§3.6) |
+| Reproducible SDK bytes | Fixed `test-dylib-repro.sh` (prerequisite 2) and `dylib-linux-repro` (two paths on one machine); the macOS cross-runner comparison runs in `sdk-repro-macos` (§3.6) |
 | `DylibResolver` `loader_host` example | Prerequisite 1 |
 
 ## 4. Windows feasibility validation plan
