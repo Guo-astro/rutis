@@ -221,8 +221,11 @@ E5 回答了 SDK 设计稿 V2 的主要问题:`RTLD_LOCAL` + 两级命名空间�
   `LC_BUILD_VERSION` 中(例:`minos 11.0 / sdk 26.5 / ld 1267.0`)。打包工具从产物读出这三项写进 `sdk.toml` 和插件清单的 `[build]`,
   L2 不一致时用于给出原因。不放进 `SDK_ID`:SDK 设计稿 §5.2 规定 L1 只放影响 ABI 的输入;而且 `build.rs` 里运行 `ld -v`
   不一定是 rustc 实际调用的链接器。发布脚本显式固定 `MACOSX_DEPLOYMENT_TARGET`(建议 13.0),CI 用 `xcode-select` 固定 Xcode。
-- **跨机器可复现(V1 的 macOS 部分)。** E6 只是同机。`sdk-repro` 矩阵加两个 macos-15 runner,不同源码、target 与 Cargo home 路径,
+- **跨机器可复现(V1 的 macOS 部分)。** E6 只是同机。`sdk-repro-macos` 矩阵加两个 macos-15 runner,不同源码、target 与 Cargo home 路径,
   按宿主锚点构建(前提二)后比较 SDK 哈希。Xcode 不同导致哈希不同属于预期,由上一条的诊断信息说明。
+  Linux 不做跨 runner 的字节比对:runner 池混用 GitHub-hosted 和自托管机器,系统链接器 / 动态 libstd 不同,
+  同一提交构建出的 `librutis_sdk.so` 字节本来就不同([#1513](https://github.com/arcships/rutis/issues/1513));
+  Linux 的路径可复现检查留在单机的 `dylib-linux-repro`(两个源码 / target 目录)。
 - **debuginfo。** macOS 的 debug map(OSO stab)记录 `.o` 文件的绝对路径,`--remap-path-prefix` 管不到。现在不出问题是因为 Cargo 默认的
   release 配置是 `debug = 0`、`strip = "debuginfo"`,而仓库没有显式写 `[profile.release]`。显式写上这两项,
   并在可复现测试中断言 SDK 不含 OSO 条目,防止有人打开 line-tables 后悄悄失去可复现性。
@@ -290,7 +293,7 @@ L1/L2 确认插件与 SDK 兼容,Team ID 确认插件是谁签的。插件的原
 | 两个版本换代,消费者重载 | `test-dylib.sh`(§3.7) |
 | 身份不符在初始化代码前被拒绝 | §3.1 + bad-boot 测试;另加依赖不符(§3.3) |
 | 宿主、SDK、libstd 被改动时拒绝启动 | `test-dylib-launcher.sh`;另加 DYLD_* 测试(§3.4) |
-| SDK 字节可复现 | 修正后的 `test-dylib-repro.sh`(前提二)+ CI 跨 runner 比对(§3.6) |
+| SDK 字节可复现 | 修正后的 `test-dylib-repro.sh`(前提二)与 `dylib-linux-repro`(单机两个路径);macOS 的跨 runner 比对在 `sdk-repro-macos`(§3.6) |
 | `DylibResolver` 的 `loader_host` 示例 | 依赖前提一 |
 
 ## 四、Windows 可行性验证方案

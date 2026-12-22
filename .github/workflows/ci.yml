@@ -272,7 +272,7 @@ jobs:
           SPECS: ${{ steps.paths.outputs.specs }}
           # Nightly turns these off unless the paths changed or it is the
           # weekly run (nightly.yml). Pull requests: specs follows its paths;
-          # sdk-repro stays in full runs.
+          # sdk-repro-macos stays in full runs.
           SPECS_INPUT: ${{ inputs.specs }}
           SDK_REPRO_INPUT: ${{ inputs.sdk_repro }}
           # JSON, as runs-on takes it.
@@ -853,7 +853,7 @@ jobs:
       - run: npm --prefix node/rutis-runtime ci
       - run: npm --prefix crates/rutis-dsh/dsh ci
       # `--all-features` turns on the dylib fixtures' `export` feature, which
-      # reads the SDK artifact hash at compile time (as in sdk-repro).
+      # reads the SDK artifact hash at compile time (as in sdk-repro-macos).
       - name: cargo clippy
         run: |
           export RUTIS_SDK_ARTIFACT_SHA256="$(printf '0%.0s' {1..64})"
@@ -1813,8 +1813,10 @@ jobs:
           JOB_STATUS: ${{ job.status }}
         run: bash tools/ci-self-hosted.sh end
 
-  # The single-runner reproducibility check (two source and target paths on
-  # one runner); the two-runner comparison runs in full runs (sdk-repro).
+  # The reproducibility check on Linux: two source and target paths on one
+  # runner. The two-runner comparison is macOS-only (sdk-repro-macos); the
+  # Linux runner pool mixes images whose system linkers produce different
+  # SDK bytes (#1513).
   dylib-linux-repro:
     needs: changes
     if: needs.changes.outputs.repro == 'true'
@@ -2215,69 +2217,15 @@ jobs:
           [ -d "$GOCACHE" ] && echo "GOCACHE still present after 5 attempts; the next run empties it by size" || true
           exit 0
 
-  # Builds of the SDK on two separate runners compared by hash. The SDK
-  # cannot come from a cache, so this stays off pull requests (Q12.6.3) and
-  # runs in full runs and for changes that run everything; the dylib jobs keep the
-  # single-runner check for dylib changes.
-  sdk-repro:
-    needs: changes
-    if: needs.changes.outputs.sdk_repro == 'true'
-    # Byte comparison needs both slots on the same runner image. The
-    # LINUX_RUNNER pool mixes GitHub-hosted and self-hosted machines whose
-    # system linkers produce different librutis_sdk.so, so a split schedule
-    # fails the compare even though both checkouts are identical
-    # (#1509: slot a on hosted, slot b on node-1-runner, three red runs).
-    runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        slot: [a, b]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: source-${{ matrix.slot }}
-      - name: self-hosted runner, start (tools/ci-self-hosted.sh)
-        if: runner.environment == 'self-hosted'
-        env:
-          RUTIS_CI_JOBS: ${{ runner.os == 'Linux' && vars.LINUX_CI_JOBS || vars.RUTIS_CI_JOBS }}
-          RUTIS_TEST_TIME_SCALE: ${{ runner.os == 'Linux' && (vars.LINUX_TEST_TIME_SCALE || '3') || runner.os == 'macOS' && (vars.MACOS_TEST_TIME_SCALE || '3') || '' }}
-        run: bash source-${{ matrix.slot }}/tools/ci-self-hosted.sh start
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - name: build SDK at independent paths
-        working-directory: source-${{ matrix.slot }}
-        env:
-          CARGO_HOME: ${{ runner.temp }}/cargo-${{ matrix.slot }}
-          CARGO_TARGET_DIR: ${{ runner.temp }}/target-${{ matrix.slot }}
-        run: |
-          mkdir -p "$CARGO_HOME"
-          export RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=$CARGO_TARGET_DIR=/target"
-          export RUTIS_SDK_LOCKFILE="$PWD/Cargo.lock"
-          # Build the SDK through the host anchor, as tools/build-dylib-bundle.sh does.
-          export RUTIS_SDK_ARTIFACT_SHA256="$(printf '0%.0s' {1..64})"
-          # rustup's own cargo and rustc, not a build cache's shim on PATH
-          # (mbx on the self-hosted Linux runners): a cache keeps its own
-          # target directory and replays objects built with other paths or
-          # flags, so the two slots would no longer differ only by the paths
-          # remapped above.
-          export RUSTC="$(rustup which rustc)"
-          "$(rustup which cargo)" build --release --locked -p rutis-cli --features dylib-plugins
-          sdk_file="$CARGO_TARGET_DIR/release/librutis_sdk.so"
-          if ! readelf -d "$sdk_file" | grep -Eq 'NEEDED.*\[libstd-[^]]*\.so\]'; then
-            readelf -d "$sdk_file"
-            echo "SDK does not depend on the dynamic libstd" >&2
-            exit 1
-          fi
-          sha256sum "$sdk_file" | cut -d ' ' -f 1 > "$RUNNER_TEMP/sdk.sha"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sdk-hash-${{ matrix.slot }}
-          path: ${{ runner.temp }}/sdk.sha
-      - name: self-hosted runner, end
-        if: always() && runner.environment == 'self-hosted'
-        run: bash source-${{ matrix.slot }}/tools/ci-self-hosted.sh end
-
-  # Same as sdk-repro, on two macOS runners (self-hosted: two runner
-  # instances, or one twice; the paths differ by slot either way). Builds in
-  # runner.temp, which the runner empties.
+  # Builds of the SDK on two macOS runners compared by hash (self-hosted: two
+  # runner instances, or one twice; the paths differ by slot either way).
+  # Builds in runner.temp, which the runner empties. The SDK cannot come from
+  # a cache, so this stays off pull requests (Q12.6.3) and runs in full runs
+  # and for changes that run everything; the dylib jobs keep the single-runner
+  # check for dylib changes. There is no Linux counterpart: the Linux runner
+  # pool mixes GitHub-hosted and self-hosted images whose system linkers
+  # produce different librutis_sdk.so bytes (#1513); Linux keeps the
+  # single-runner two-path check in dylib-linux-repro.
   sdk-repro-macos:
     needs: changes
     if: needs.changes.outputs.sdk_repro == 'true'
@@ -2334,6 +2282,7 @@ jobs:
         if: always() && runner.environment == 'self-hosted'
         run: bash source-${{ matrix.slot }}/tools/ci-self-hosted.sh end
 
+  # The comparison runs on Linux so it never blocks scarce macOS runners.
   sdk-repro-macos-compare:
     runs-on: ${{ fromJSON(vars.LINUX_RUNNER || '"ubuntu-24.04"') }}
     needs: [changes, sdk-repro-macos]
@@ -2344,18 +2293,6 @@ jobs:
           pattern: sdk-hash-macos-*
           path: ${{ runner.temp }}/hashes
       - run: cmp "$RUNNER_TEMP"/hashes/sdk-hash-macos-a/sdk.sha "$RUNNER_TEMP"/hashes/sdk-hash-macos-b/sdk.sha
-
-  # The comparisons run on Linux so they never block scarce macOS runners.
-  sdk-repro-compare:
-    runs-on: ${{ fromJSON(vars.LINUX_RUNNER || '"ubuntu-24.04"') }}
-    needs: [changes, sdk-repro]
-    if: needs.changes.outputs.sdk_repro == 'true'
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: sdk-hash-[ab]
-          path: ${{ runner.temp }}/hashes
-      - run: cmp "$RUNNER_TEMP"/hashes/sdk-hash-a/sdk.sha "$RUNNER_TEMP"/hashes/sdk-hash-b/sdk.sha
 
   # The TLA+ design models (specs/, quality standard §11.2): TLC runs every
   # configuration of a model and compares each outcome with its
@@ -2435,9 +2372,7 @@ jobs:
       - runtimes-go
       - runtimes-kotlin
       - runtimes-swift
-      - sdk-repro
       - sdk-repro-macos
-      - sdk-repro-compare
       - sdk-repro-macos-compare
       - specs
     runs-on: ${{ fromJSON(vars.GATE_RUNNER || '"ubuntu-24.04"') }}
