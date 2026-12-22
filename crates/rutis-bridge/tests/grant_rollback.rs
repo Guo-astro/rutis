@@ -50,8 +50,14 @@ struct Metered {
 
 impl Sender for Metered {
     fn send(&mut self, message: &[u8]) -> Result<(), ChannelError> {
-        self.inner.send(message)?;
+        // Count before the far end can see the message: it may reply before
+        // this thread runs its next instruction, and the caller's sent() check
+        // would then miss the message (#1515).
         self.sent.fetch_add(1, Ordering::SeqCst);
+        if let Err(error) = self.inner.send(message) {
+            self.sent.fetch_sub(1, Ordering::SeqCst);
+            return Err(error);
+        }
         Ok(())
     }
 
