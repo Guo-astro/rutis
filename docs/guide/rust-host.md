@@ -8,10 +8,10 @@
 
 ```toml
 [dependencies]
-rutis = "0.25"
-rutis-loader = { version = "0.25", features = ["node"] }
-rutis-bridge = { version = "0.25", features = ["websocket"] }
-rutis-host = "0.25"                # connect::SpawnPlugin 和 languages 启动本机的语言运行时
+rutis = "0.26"
+rutis-loader = { version = "0.26", features = ["node"] }
+rutis-bridge = { version = "0.26", features = ["websocket"] }
+rutis-host = "0.26"                # connect::SpawnPlugin 和 languages 启动本机的语言运行时
 schemars = "1"                     # Builtins::register 解码的配置类型派生 schemars::JsonSchema
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

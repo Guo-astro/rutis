@@ -4,6 +4,10 @@
 
 rutis 的所有包用同一个版本号。每个版本的完整说明在 [docs/releases](docs/releases)，中英两份；[GitHub 发布页](https://github.com/arcships/rutis/releases)上是同样的说明。跨次版本升级前，先看那个版本的迁移指南（说明里有链接）。
 
+## 0.26.0
+
+0.26 加入可选的进程内观测、`rutis-ops` / `rutis-ffi` 控制面与 C ABI、Python / Node / Bun / Go / Swift 6 / Kotlin 的嵌入式 Host SDK；事件分发、注册表与会话线路做了性能改造。Rust 最低版本升到 1.98。[迁移到 0.26](docs/migration-0.26.md) · [发布说明](docs/releases/0.26.0.md)
+
 ## 0.25.2
 
 Swift App 停机按装载逆序清理，所有插件共用 `shutdownTimeout`。多个慢清理需要更长时间的应用可以调高该预算。[#1485](https://github.com/arcships/rutis/issues/1485)

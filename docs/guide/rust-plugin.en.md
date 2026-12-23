@@ -473,7 +473,7 @@ Bonjour, Ada!
 
 ## 8. Publish
 
-Publish to crates.io: add `description` and `license` to `Cargo.toml` (crates.io requires them); the package name is global on crates.io, for example `your-name-greeter`. The dependency range is `rutis = "0.25"`, that is `>=0.25.0, <0.26.0`: a 0.x minor release of rutis may make incompatible changes.
+Publish to crates.io: add `description` and `license` to `Cargo.toml` (crates.io requires them); the package name is global on crates.io, for example `your-name-greeter`. The dependency range is `rutis = "0.26"`, that is `>=0.26.0, <0.27.0`: a 0.x minor release of rutis may make incompatible changes.
 
 ```toml
 [package]
@@ -487,7 +487,7 @@ license = "MIT"
 name = "greeter"
 
 [dependencies]
-rutis = "0.25"
+rutis = "0.26"
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

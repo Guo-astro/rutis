@@ -100,6 +100,10 @@ Attach a clean lockfile upgrade from Dim with its Rust host, generated types and
 
 Record the five-role published-package trial, remaining compatibility exceptions and the maintainer decision in the [RC tracker](https://github.com/arcships/rutis/issues/1475).
 
+## 0.26.0
+
+0.26.0 is the minor release after 0.25.2: opt-in in-process observability, `rutis-ops` / `rutis-ffi` and embedded Host SDKs for six languages, and hot-path performance work in events and the registry; the minimum Rust version rises to 1.98. The upgrade baseline is the published 0.25.2 release. The [release tracker](https://github.com/arcships/rutis/issues/1518) records package, installation and tag verification. [Release notes](releases/0.26.0.en.md) · [Migrating to 0.26](migration-0.26.en.md)
+
 ## 0.25.2
 
 The 0.25.2 patch carries the Swift and Kotlin shutdown fixes. The upgrade baseline is the published 0.25.1 release. The [release tracker](https://github.com/arcships/rutis/issues/1494) records package, installation and tag verification. [Release notes](releases/0.25.2.en.md)

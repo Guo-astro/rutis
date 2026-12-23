@@ -4,6 +4,10 @@
 
 Every rutis package shares one version number. Each release has full notes in [docs/releases](docs/releases), in English and Chinese; the same notes are on the [GitHub releases](https://github.com/arcships/rutis/releases) page. Before upgrading across a minor version, read that version's migration guide (linked from its notes).
 
+## 0.26.0
+
+0.26 adds optional in-process observability, the `rutis-ops` / `rutis-ffi` control plane and C ABI, and embedded Host SDKs for Python, Node, Bun, Go, Swift 6 and Kotlin; event dispatch, the registry and the session wire paths got performance work. The minimum Rust version is now 1.98. [Migrating to 0.26](docs/migration-0.26.en.md) · [Release notes](docs/releases/0.26.0.en.md)
+
 ## 0.25.2
 
 Swift App shutdown now shares `shutdownTimeout` across plugin cleanups in reverse load order. Apps that need more time for several slow cleanups can raise this budget. [#1485](https://github.com/arcships/rutis/issues/1485)

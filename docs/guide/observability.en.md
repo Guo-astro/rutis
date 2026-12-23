@@ -7,7 +7,7 @@ A Rust host and `rutis-host` can collect in-process observations: which Rutis bo
 ### Rust hosts
 
 ```toml
-rutis = { version = "0.25", features = ["observability"] }
+rutis = { version = "0.26", features = ["observability"] }
 ```
 
 Choose the mode when creating the root:
