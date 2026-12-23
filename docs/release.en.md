@@ -104,6 +104,14 @@ Record the five-role published-package trial, remaining compatibility exceptions
 
 0.26.0 is the minor release after 0.25.2: opt-in in-process observability, `rutis-ops` / `rutis-ffi` and embedded Host SDKs for six languages, and hot-path performance work in events and the registry; the minimum Rust version rises to 1.98. The upgrade baseline is the published 0.25.2 release. The [release tracker](https://github.com/arcships/rutis/issues/1518) records package, installation and tag verification. [Release notes](releases/0.26.0.en.md) · [Migrating to 0.26](migration-0.26.en.md)
 
+The persisted sample is copied from 0.25.2 to `tests/fixtures/persisted/0.26.0/` with `observability` added; dsh's user layer is unchanged. Earlier samples and expectations are untouched; `rutis.json` `format` stays 1.
+
+Release gate and publish (2026-12-23, tag `v0.26.0` at `df8ec2a0`, run [51219468796](https://github.com/arcships/rutis/actions/runs/51219468796) attempt 5):
+
+- The release gate passed; `crates` (11), `npm` (4), PyPI `rutis` / `rutis-host`, `maven`, Go `go/rutis/v0.26.0` and the GitHub Release all succeeded.
+- Attempts 1–3 were rerun after macOS hosted jobs were cancelled while queued (#1517); attempt 4's `crates` failed with 403 because `CARGO_TOKEN` had expired (#1520); attempt 5 passed after renewal.
+- Post-release verification passed. Not run: the two-machine network smoke and the pre-release agent trial (#663, does not block a release).
+
 ## 0.25.2
 
 The 0.25.2 patch carries the Swift and Kotlin shutdown fixes. The upgrade baseline is the published 0.25.1 release. The [release tracker](https://github.com/arcships/rutis/issues/1494) records package, installation and tag verification. [Release notes](releases/0.25.2.en.md)
