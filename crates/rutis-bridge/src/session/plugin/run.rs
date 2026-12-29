@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberView, Key, TypeKey};
+use rutis::internal::CtxInternal;
 use rutis::{Ctx, Error as RutisError};
 use serde_json::Value as Json;
 use tokio::sync::watch;
 
 use super::failed;
 use super::rows::{describe, Described};
-use super::services::Target;
 use crate::runtime::{row_projection_of, HostLease, Process, RowSchema};
 use crate::session::{host_key, CallerRow, HostDispatch};
 
@@ -119,7 +119,6 @@ async fn start(
         false => Vec::new(),
     };
     let (injects, optional) = (keys(&schema.inject), keys(&schema.optional));
-    let target = Target::new();
     let view = running.ctx.plugin(RunRow {
         name: format!("{far}:{plugin}"),
         plugin,
@@ -128,9 +127,7 @@ async fn start(
         injects,
         optional,
         process: running.process,
-        target: target.clone(),
     });
-    target.set_view(view.clone());
     *mounted.lock().unwrap() = Some(view.clone());
     (&view).await.map_err(|error| error.to_string())
 }
@@ -149,7 +146,6 @@ struct RunRow {
     /// for).
     optional: Vec<Key<dyn HostDispatch>>,
     process: Arc<Process>,
-    target: Target,
 }
 
 impl DynPlugin for RunRow {
@@ -163,7 +159,6 @@ impl DynPlugin for RunRow {
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<Effect, RutisError>> {
         Box::pin(async move {
-            self.target.applied(ctx)?;
             let process = self.process.clone();
             let key = format!("{}#{}", self.plugin, RUNS.fetch_add(1, Ordering::Relaxed));
             // Ending or failing there ends or fails it here.
@@ -171,8 +166,10 @@ impl DynPlugin for RunRow {
             process.on_row_ended(&key, move || {
                 let _ = ending.dispose_self();
             });
-            let failing = self.target.clone();
-            process.on_row_failed(&key, move |error| failing.fail(error.to_string()));
+            let failing = ctx.clone();
+            process.on_row_failed(&key, move |error| {
+                let _ = failing.fail_self(failed(error));
+            });
             process.name_row(&key, &self.name);
             self.load(ctx, process, key).await
         })
@@ -254,8 +251,10 @@ impl RunRow {
             release(leases).await;
             return Err(failed(refused));
         }
-        let failing = self.target.clone();
-        projection.on_refused(move |why| failing.fail(why));
+        let failing = ctx.clone();
+        projection.on_refused(move |why| {
+            let _ = failing.fail_self(failed(why));
+        });
         Ok(Effect::AsyncDisposer(Box::new(move || {
             Box::pin(async move {
                 // Its services go first, and their users stop, before the

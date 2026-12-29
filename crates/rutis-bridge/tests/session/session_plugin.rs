@@ -1492,6 +1492,8 @@ struct Runtime {
     labels: std::sync::Mutex<Vec<String>>,
     /// Each row loaded (`rows.load`): its plugin and the names it isolates.
     isolates: std::sync::Mutex<Vec<(String, Json)>>,
+    /// Keys of loaded `contacts` rows, to drive `rows.failed` in tests.
+    loaded_keys: std::sync::Mutex<Vec<String>>,
 }
 
 impl Runtime {
@@ -1545,6 +1547,7 @@ impl Dispatch for Runtime {
             }
             ("", "rows.load") => {
                 let key = args[0].as_str().unwrap().to_owned();
+                self.loaded_keys.lock().unwrap().push(key.clone());
                 let version = self
                     .version
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -1573,6 +1576,7 @@ async fn on_a_runtime(
     Arc<Runtime>,
     rutis_bridge::SessionHandle,
     rutis_bridge::session::Connection,
+    FiberView,
 ) {
     let (ours, theirs) = rutis_bridge::memory::pair();
     let mut endpoint = Endpoint::rust(id("rt"));
@@ -1587,12 +1591,10 @@ async fn on_a_runtime(
         .await
         .unwrap();
     let handle = greeted.handle();
-    within("the session", async {
-        (&main.plugin(greeted)).await.unwrap()
-    })
-    .await;
+    let session = main.plugin(greeted);
+    within("the session", async { (&session).await.unwrap() }).await;
     assert!(handle.process().is_some(), "mounted with its process");
-    (runtime, handle, connection)
+    (runtime, handle, connection, session)
 }
 
 /// A language runtime runs a plugin through the row contract: its
@@ -1600,7 +1602,7 @@ async fn on_a_runtime(
 #[tokio::test(flavor = "multi_thread")]
 async fn run_on_a_language_runtime() {
     let main = kernel("main");
-    let (_runtime, handle, _connection) = on_a_runtime(&main).await;
+    let (_runtime, handle, _connection, _session) = on_a_runtime(&main).await;
     let row = handle.run("contacts", json!({})).unwrap();
     within("the load", row.loaded()).await.unwrap();
     assert_eq!(
@@ -1638,7 +1640,7 @@ async fn run_on_a_language_runtime() {
 #[tokio::test(flavor = "multi_thread")]
 async fn run_lends_optional_services_there_at_start() {
     let main = kernel("main");
-    let (runtime, handle, _connection) = on_a_runtime(&main).await;
+    let (runtime, handle, _connection, _session) = on_a_runtime(&main).await;
     // Not here: it loads all the same, with nothing lent.
     let row = handle.run("reader", json!({})).unwrap();
     within("the load", row.loaded()).await.unwrap();
@@ -1750,4 +1752,187 @@ async fn events_offered_to_a_runtime_take_its_listeners_at_once() {
         let reply = within("events.on", answer).await.unwrap();
         assert_eq!(reply, Ok(()), "round {round}");
     }
+}
+
+// ── issue #1521: closing sessions releases imported fibers and host state ──
+
+/// A kernel whose root `Shared` keeps `probe` alive through its `ErrorSink`,
+/// so `Weak::upgrade` reports whether the root's shared state was reclaimed
+/// after shutdown.
+fn probed_kernel(name: &str) -> (Ctx, std::sync::Weak<()>) {
+    let probe = Arc::new(());
+    let weak = Arc::downgrade(&probe);
+    let root = Ctx::root_with_sink(
+        tokio::runtime::Handle::current(),
+        Arc::new(move |_| {
+            let _ = &probe;
+        }),
+    );
+    root.provide(LocalId(id(name))).unwrap();
+    (root, weak)
+}
+
+/// Issue #1521: shutting down roots that imported remote services must not
+/// retain the imported fiber or the host's root `Shared` via a strong
+/// `FiberInner -> RemotePlugin -> FiberView` cycle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_roots_with_imported_services_releases_host_state() {
+    for round in 0..20 {
+        let (source, source_alive) = probed_kernel("source");
+        let (host, host_alive) = probed_kernel("host");
+        (&source.plugin(provides("counter", "counter", "1")))
+            .await
+            .unwrap();
+        let (left, right) = rutis_bridge::memory::pair();
+        let source_session = source.plugin(Session::new(left));
+        let host_session = host.plugin(Session::new(right));
+        within("both sessions", async {
+            (&source_session).await.unwrap();
+            (&host_session).await.unwrap();
+        })
+        .await;
+        assert_eq!(get(&host, "counter").await, "1");
+        within("host shutdown", host.shutdown()).await.unwrap();
+        within("source shutdown", source.shutdown()).await.unwrap();
+        drop(host_session);
+        drop(source_session);
+        drop(host);
+        drop(source);
+        eventually(
+            || (host_alive.upgrade().is_none() && source_alive.upgrade().is_none()).then_some(()),
+            &format!("round {round}: both roots' Shared state released"),
+        )
+        .await;
+    }
+}
+
+/// Issue #1521 regression guard: when a remote provider announces a service
+/// already provided locally, the imported plugin enters `Failed`; when the
+/// remote provider later withdraws that service while the session stays open,
+/// the failed import must be disposed while both sessions stay active and the
+/// local provider keeps answering.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawing_a_refused_imported_service_disposes_it_in_a_live_session() {
+    let (office, office_alive) = probed_kernel("office");
+    let (main, main_alive) = probed_kernel("main");
+    let remote_weather = office.plugin(provides("weather", "weather", "office"));
+    (&remote_weather).await.unwrap();
+    (&main.plugin(Provides {
+        row: Some("weather"),
+        ..provides("local-weather", "weather", "main")
+    }))
+        .await
+        .unwrap();
+    let (at_office, at_main) = pair(&office, &main).await;
+
+    let refused = eventually(
+        || {
+            plugin(&main, "office:weather")
+                .and_then(|(state, error)| (state == FiberState::Failed).then_some(error))
+        },
+        "office:weather failing",
+    )
+    .await
+    .unwrap();
+    assert!(
+        refused.contains(
+            "office:weather: weather is provided here by row weather: not registered from office"
+        ),
+        "{refused}"
+    );
+    assert_eq!(get(&main, "weather").await, "main");
+
+    // Withdraw the duplicate service on the far end while the session stays open.
+    within("remote weather unloading", remote_weather.dispose())
+        .await
+        .unwrap();
+    eventually(
+        || {
+            plugin(&main, "office:weather")
+                .is_none_or(|(state, _)| state == FiberState::Disposed)
+                .then_some(())
+        },
+        "withdrawn refused import disposed",
+    )
+    .await;
+    assert_eq!(at_main.state().state, FiberState::Active);
+    assert_eq!(at_office.state().state, FiberState::Active);
+    assert_eq!(get(&main, "weather").await, "main");
+
+    // Closing both roots releases all shared state with no retained cycle.
+    within("main shutdown", main.shutdown()).await.unwrap();
+    within("office shutdown", office.shutdown()).await.unwrap();
+    drop(at_main);
+    drop(at_office);
+    drop(remote_weather);
+    drop(main);
+    drop(office);
+    eventually(
+        || (main_alive.upgrade().is_none() && office_alive.upgrade().is_none()).then_some(()),
+        "both roots' Shared state released after refusal and withdrawal",
+    )
+    .await;
+}
+
+/// `RunRow` (`SessionHandle::run`) must not retain a strong cycle through its
+/// own `FiberView`: ending a session on a long-lived host releases `Process`,
+/// a `rows.failed` notification transitions the row to `Failed` via
+/// `fail_self`, and shutting down the host releases its root `Shared`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_session_and_run_row_releases_process_and_host_state() {
+    // 1. Long-lived host: closing a runtime session after running a row drops `Process`.
+    let host = kernel("main");
+    let (runtime, handle, connection, session) = on_a_runtime(&host).await;
+    let weak_process = Arc::downgrade(&handle.process().expect("process mounted"));
+    let row = handle.run("contacts", json!({})).unwrap();
+    within("the load", row.loaded()).await.unwrap();
+    assert_eq!(
+        plugin(&host, "rt:contacts").map(|p| p.0),
+        Some(FiberState::Active)
+    );
+    drop(row);
+    within("session dispose", session.dispose()).await.unwrap();
+    drop(session);
+    drop(handle);
+    drop(connection);
+    drop(runtime);
+    eventually(
+        || weak_process.upgrade().is_none().then_some(()),
+        "Process dropped after RunRow and session stopped",
+    )
+    .await;
+    within("host shutdown", host.shutdown()).await.unwrap();
+
+    // 2. Runtime failure (`rows.failed`) transitions `RunRow` to `Failed` and
+    //    root shutdown releases the host's `Shared` state.
+    let (main, main_alive) = probed_kernel("main");
+    let (runtime, handle, connection, session) = on_a_runtime(&main).await;
+    let row = handle.run("contacts", json!({})).unwrap();
+    within("the load", row.loaded()).await.unwrap();
+    let key = runtime.loaded_keys.lock().unwrap()[0].clone();
+    let _ = connection
+        .invoke_async("", "rows.failed", json!([key, "boom in remote row"]).into())
+        .await;
+    let error = eventually(
+        || {
+            plugin(&main, "rt:contacts")
+                .and_then(|(state, error)| (state == FiberState::Failed).then_some(error))
+        },
+        "rt:contacts failing via rows.failed",
+    )
+    .await
+    .unwrap();
+    assert!(error.contains("boom in remote row"), "{error}");
+    drop(row);
+    drop(session);
+    drop(handle);
+    drop(connection);
+    drop(runtime);
+    within("main shutdown", main.shutdown()).await.unwrap();
+    drop(main);
+    eventually(
+        || main_alive.upgrade().is_none().then_some(()),
+        "main root Shared state released after failed RunRow",
+    )
+    .await;
 }
