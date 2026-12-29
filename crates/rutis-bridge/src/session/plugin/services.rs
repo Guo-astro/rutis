@@ -80,75 +80,13 @@ impl Exports {
     }
 }
 
-/// A plugin of the far end here (`<id>:<plugin>`), or a row this end runs
-/// there: what fails it.
-#[derive(Clone)]
-pub(super) struct Target {
-    inner: Arc<TargetInner>,
-}
-
-struct TargetInner {
-    /// Its fiber's context, once it applied.
-    ctx: Mutex<Option<Ctx>>,
-    view: Mutex<Option<FiberView>>,
-    /// Why it failed: its next apply fails with it.
-    refused: Mutex<Option<String>>,
-    /// It failed: what the far end says of it is no longer provided.
-    failed: Mutex<bool>,
-}
-
-impl Target {
-    pub(super) fn new() -> Self {
-        Self {
-            inner: Arc::new(TargetInner {
-                ctx: Mutex::default(),
-                view: Mutex::default(),
-                refused: Mutex::default(),
-                failed: Mutex::new(false),
-            }),
-        }
-    }
-
-    /// Its fiber.
-    pub(super) fn set_view(&self, view: FiberView) {
-        *self.inner.view.lock().unwrap() = Some(view);
-    }
-
-    /// Its fiber applies with `ctx`: fails if it was refused.
-    pub(super) fn applied(&self, ctx: &Ctx) -> Result<(), RutisError> {
-        if let Some(refused) = self.inner.refused.lock().unwrap().take() {
-            return Err(RutisError::from(ErrorKind::PluginFailed(refused.into())));
-        }
-        *self.inner.ctx.lock().unwrap() = Some(ctx.clone());
-        Ok(())
-    }
-
-    /// Fail its fiber with `why`: it restarts and fails so.
-    pub(super) fn fail(&self, why: String) {
-        *self.inner.failed.lock().unwrap() = true;
-        *self.inner.refused.lock().unwrap() = Some(why);
-        self.inner.ctx.lock().unwrap().take();
-        if let Some(view) = self.inner.view.lock().unwrap().clone() {
-            tokio::spawn(async move {
-                let _ = view.restart().await;
-            });
-        }
-    }
-
-    fn failed(&self) -> bool {
-        *self.inner.failed.lock().unwrap()
-    }
-
-    fn ctx(&self) -> Option<Ctx> {
-        self.inner.ctx.lock().unwrap().clone()
-    }
-
-    async fn dispose(&self) {
-        let view = self.inner.view.lock().unwrap().clone();
-        if let Some(view) = view {
-            let _ = view.dispose().await;
-        }
-    }
+/// A mounted remote plugin, owned by [`Imports`] outside the fiber so the
+/// plugin itself holds no strong reference back to its own [`FiberView`].
+struct RemoteTarget {
+    view: FiberView,
+    /// Its fiber's context while active; `None` once it failed so further
+    /// announcements for this plugin are ignored.
+    ctx: Option<Ctx>,
 }
 
 /// A plugin of the far end, here: what it provides is provided from its
@@ -157,7 +95,9 @@ struct RemotePlugin {
     name: String,
     /// The provider's row, when it has one.
     row: Option<String>,
-    target: Target,
+    /// One-shot handoff of the fiber's context back to [`Imports::announce`],
+    /// taken as soon as the mount settles.
+    ctx: Arc<Mutex<Option<Ctx>>>,
 }
 
 impl DynPlugin for RemotePlugin {
@@ -170,7 +110,7 @@ impl DynPlugin for RemotePlugin {
             if let Some(row) = &self.row {
                 ctx.mark_row(row)?;
             }
-            self.target.applied(ctx)?;
+            *self.ctx.lock().unwrap() = Some(ctx.clone());
             Ok(Effect::Done)
         })
     }
@@ -190,7 +130,7 @@ struct Imported {
 struct ImportState {
     services: HashMap<String, Imported>,
     /// The remote plugins, by the far end's name for them.
-    plugins: HashMap<String, Target>,
+    plugins: HashMap<String, RemoteTarget>,
     /// Every row of this end's process whose services came: a late
     /// announcement of one that is gone is not another plugin.
     rows: HashSet<String>,
@@ -292,51 +232,58 @@ impl Imports {
             provided: None,
             routed: false,
         };
-        let target = match state.plugins.get(&plugin) {
+        let ctx = match state.plugins.get(&plugin) {
             // A row of this end's that is gone: nothing of it comes back.
             _ if state.rows.contains(&plugin) => None,
-            Some(target) => Some(target.clone()),
+            Some(target) => target.ctx.clone(),
             None => {
-                let target = Target::new();
+                let handoff = Arc::new(Mutex::new(None));
                 let view = self.ctx.plugin(RemotePlugin {
                     name: format!("{}:{plugin}", self.far),
                     row: row.clone(),
-                    target: target.clone(),
+                    ctx: handoff.clone(),
                 });
-                target.set_view(view.clone());
-                state.plugins.insert(plugin.clone(), target.clone());
-                let _ = view.await;
-                Some(target)
+                let _ = (&view).await;
+                let ctx = handoff.lock().unwrap().take();
+                state.plugins.insert(
+                    plugin.clone(),
+                    RemoteTarget {
+                        view,
+                        ctx: ctx.clone(),
+                    },
+                );
+                ctx
             }
         };
-        let provided = match target.filter(|target| !target.failed()) {
+        let provided = match ctx {
             None => None,
-            Some(target) => match target.ctx() {
-                None => None,
-                Some(ctx) => {
-                    let service = announced.service(
-                        self.session.clone(),
-                        format!("row {}:{plugin}", self.far),
-                        Some(self.session.tag().to_owned()),
-                    );
-                    match ctx.provide_at(host_key(&name), Arc::new(service)) {
-                        Ok(provided) => Some(provided),
-                        Err(error) => {
-                            let why = match &*error {
-                                ErrorKind::ServiceExists(_) => format!(
-                                    "{}:{plugin}: {name} is provided here by {}: not registered from {}",
-                                    self.far,
-                                    self.holder(&name),
-                                    self.far
-                                ),
-                                other => format!("{}:{plugin}: {name}: {other}", self.far),
-                            };
-                            target.fail(why);
-                            None
+            Some(ctx) => {
+                let service = announced.service(
+                    self.session.clone(),
+                    format!("row {}:{plugin}", self.far),
+                    Some(self.session.tag().to_owned()),
+                );
+                match ctx.provide_at(host_key(&name), Arc::new(service)) {
+                    Ok(provided) => Some(provided),
+                    Err(error) => {
+                        let why = match &*error {
+                            ErrorKind::ServiceExists(_) => format!(
+                                "{}:{plugin}: {name} is provided here by {}: not registered from {}",
+                                self.far,
+                                self.holder(&name),
+                                self.far
+                            ),
+                            other => format!("{}:{plugin}: {name}: {other}", self.far),
+                        };
+                        if let Some(remote) = state.plugins.get_mut(&plugin) {
+                            remote.ctx = None;
                         }
+                        let _ =
+                            ctx.fail_self(RutisError::from(ErrorKind::PluginFailed(why.into())));
+                        None
                     }
                 }
-            },
+            }
         };
         state.services.insert(name, Imported { provided, ..entry });
         Ok(())
@@ -381,7 +328,7 @@ impl Imports {
         if !providing {
             if let Some(target) = state.plugins.remove(&plugin) {
                 drop(state);
-                target.dispose().await;
+                let _ = target.view.dispose().await;
             }
         }
         Ok(())

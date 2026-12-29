@@ -60,12 +60,12 @@
 //! the name under its instance's label, so rows of other instances, which
 //! share the process, do not see it.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, PluginFactory, TypeKey};
+use rutis::internal::CtxInternal;
 use rutis::{Ctx, Error};
 use rutis_bridge::runtime::{
     row_projection_of, ForeignPlugin, HostLease, PluginMounter, Process, Projection,
@@ -356,55 +356,6 @@ struct JsFactory {
     announced: KeyOf,
     /// The key of each name of the row's own `inject` it leases.
     row_inject: InjectKeyOf,
-    /// Why a running row was refused a service it provided after loading,
-    /// by its fiber: the restart that follows fails with it.
-    refused: Refused,
-}
-
-/// See [`JsFactory::refused`].
-type Refused = Arc<Refusals>;
-
-/// Why rows were refused a service they provided after loading, by fiber.
-/// A refusal is for the one restart it causes: only the apply that restart
-/// runs fails with it. One recorded while another restart was already on
-/// its way, or left once its restart has run (one that waited for a
-/// dependency instead of applying), fails no later generation, which may
-/// run when the clash is long gone; that one is refused again if it
-/// provides the name while the clash is still there.
-#[derive(Default)]
-struct Refusals(Mutex<HashMap<rutis::host::InstanceId, (SessionError, bool)>>);
-
-impl Refusals {
-    /// Record why `instance` was refused, unless it was already.
-    fn record(&self, instance: rutis::host::InstanceId, why: SessionError) {
-        self.0
-            .lock()
-            .unwrap()
-            .entry(instance)
-            .or_insert((why, false));
-    }
-
-    /// The restart for `instance`'s refusal is about to run: its apply
-    /// fails with it.
-    fn arm(&self, instance: rutis::host::InstanceId) {
-        if let Some((_, armed)) = self.0.lock().unwrap().get_mut(&instance) {
-            *armed = true;
-        }
-    }
-
-    /// Why this apply of `instance` fails: the refusal whose restart runs it.
-    fn take(&self, instance: rutis::host::InstanceId) -> Option<SessionError> {
-        let mut refusals = self.0.lock().unwrap();
-        match refusals.get(&instance) {
-            Some((_, true)) => refusals.remove(&instance).map(|(why, _)| why),
-            _ => None,
-        }
-    }
-
-    /// The refusal's restart has run, or will not: it fails nothing more.
-    fn forget(&self, instance: rutis::host::InstanceId) {
-        self.0.lock().unwrap().remove(&instance);
-    }
 }
 
 impl JsFactory {
@@ -485,7 +436,6 @@ impl JsFactory {
             // as a Rust type is resolved natively by the runtime (D3). A
             // copy of a definition has no row `inject` to lease.
             row_inject: Arc::new(|_| None),
-            refused: Refused::default(),
         }
     }
 
@@ -545,7 +495,6 @@ impl PluginFactory<Value> for JsFactory {
             injects: self.injects.clone(),
             announced: self.announced.clone(),
             row_inject: self.row_inject.clone(),
-            refused: self.refused.clone(),
         }))
     }
 }
@@ -565,7 +514,6 @@ struct JsRow {
     injects: Vec<TypeKey>,
     announced: KeyOf,
     row_inject: InjectKeyOf,
-    refused: Refused,
 }
 
 /// The row failed with `error`, kept as it is: a plugin's error from the
@@ -579,21 +527,14 @@ fn failed(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
 /// A row refused a service name another provider has: printed as the
 /// row's state on its own (`b: forecast is already provided by a`).
 fn refused(reason: String) -> Error {
-    rutis::Error::from(ErrorKind::PluginFailed(Box::new(provide_error(reason))))
+    rutis::Error::from(ErrorKind::PluginFailed(Box::new(
+        rutis_bridge::session::Error::Remote {
+            name: "ProvideError".into(),
+            message: reason,
+            graph: None,
+        },
+    )))
 }
-
-/// The error of a row refused a service name: `ProvideError`, printed as
-/// its message alone.
-fn provide_error(reason: String) -> SessionError {
-    SessionError::Remote {
-        name: "ProvideError".into(),
-        message: reason,
-        graph: None,
-    }
-}
-
-/// An error rutis-bridge's sessions carry (a far end's, with its graph).
-type SessionError = rutis_bridge::session::Error;
 
 impl DynPlugin for JsRow {
     fn name(&self) -> &str {
@@ -606,13 +547,6 @@ impl DynPlugin for JsRow {
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<Effect, Error>> {
         Box::pin(async move {
-            // Restarted because it provided a service another provider has:
-            // it fails as it would have had it provided it while loading.
-            // Or because its code left an error unhandled (#688): it fails
-            // with that error.
-            if let Some(error) = self.refused.take(ctx.instance()) {
-                return Err(failed(error));
-            }
             let process = match &self.runtime {
                 RowRuntime::Connection(process) => process.clone(),
                 RowRuntime::Session(row) => {
@@ -830,13 +764,11 @@ impl JsRow {
         // traced to it (#688): the runtime and its other rows go on.
         // Registered before the load, as an error may come right after it
         // (the load itself fails for one while it loads). One that comes
-        // while this apply still finishes restarts the fiber all the same:
-        // the kernel's restart cancels the apply running, whose cleanup
-        // unloads the runtime's row, before the next apply fails.
-        let tasks = tokio::runtime::Handle::current();
-        let (refusals, restarting) = (self.refused.clone(), ctx.clone());
+        // while this apply still finishes fails this generation once apply
+        // returns, running its cleanup to unload the runtime's row.
+        let failing = ctx.clone();
         process.on_row_failed(&key, move |why| {
-            fail_running(&restarting, &refusals, &tasks, why)
+            let _ = failing.fail_self(failed(why));
         });
         // Its listeners' descriptions and failure reports name it by its id.
         process.name_row(&key, &id);
@@ -902,47 +834,14 @@ impl JsRow {
             let _ = process.unload_row(&key).await;
             return Err(error);
         }
-        // One it provides afterwards fails it the same way: the fiber
-        // restarts, and that load fails with why.
-        let tasks = tokio::runtime::Handle::current();
-        let (refused, restarting) = (self.refused.clone(), ctx.clone());
-        projection
-            .on_refused(move |why| fail_running(&restarting, &refused, &tasks, provide_error(why)));
+        // One it provides afterwards fails it the same way: this generation
+        // unloads and enters Failed with why.
+        let failing = ctx.clone();
+        projection.on_refused(move |why| {
+            let _ = failing.fail_self(refused(why));
+        });
         Ok((key, projection))
     }
-}
-
-/// Fail the running row of `restarting` with `why`: its fiber restarts,
-/// and that apply fails with why ([`Refusals`]). A row a service clash
-/// refused fails so, and one whose code left an error unhandled (#688).
-fn fail_running(
-    restarting: &Ctx,
-    refused: &Refused,
-    tasks: &tokio::runtime::Handle,
-    why: SessionError,
-) {
-    let generation = restarting.cancellation_token();
-    if generation.is_cancelled() {
-        return; // already unloading or restarted
-    }
-    refused.record(restarting.instance(), why);
-    let ctx = restarting.clone();
-    let refused = refused.clone();
-    tasks.spawn(async move {
-        let instance = ctx.instance();
-        let view = ctx
-            .diagnostics()
-            .plugins
-            .into_iter()
-            .find(|plugin| plugin.instance == instance)
-            .and_then(|plugin| ctx.view(plugin.id));
-        // Gone or restarting anyway: nothing to fail.
-        if let Some(view) = view.filter(|_| !generation.is_cancelled()) {
-            refused.arm(instance);
-            let _ = view.restart().await;
-        }
-        refused.forget(instance);
-    });
 }
 
 /// Mounts the copies of plugin definitions other languages hand over: each

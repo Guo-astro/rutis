@@ -2052,6 +2052,40 @@ impl crate::internal::CtxInternal for Ctx {
     fn named(&self, name: impl Into<Arc<str>>) -> crate::events::Filtered<'_> {
         crate::events::Filtered::named(self, name.into())
     }
+
+    fn fail_self(&self, error: Error) -> Result<(), Error> {
+        let fiber = self.0.fiber.upgrade().ok_or(ErrorKind::InactiveEffect)?;
+        if fiber.is_root {
+            return Err(ErrorKind::Validation {
+                issues: vec!["the root cannot fail itself".into()],
+            }
+            .into());
+        }
+        let generation = {
+            let mut tr = fiber.transition.lock().unwrap();
+            if self.0.shared.closing.load(Ordering::SeqCst) || fiber.closing.load(Ordering::SeqCst)
+            {
+                return Err(ErrorKind::Closed.into());
+            }
+            if tr.terminal_task.is_some() || !fiber.alive.load(Ordering::SeqCst) {
+                return Err(ErrorKind::InactiveEffect.into());
+            }
+            let stale = self.0.generation.is_some_and(|g| g != tr.generation);
+            if stale
+                || self.cancellation_token().is_cancelled()
+                || tr.pre_cancelled
+                || tr.self_failed.is_some()
+                || !matches!(tr.state, FiberState::Loading | FiberState::Active)
+            {
+                return Err(ErrorKind::InactiveEffect.into());
+            }
+            tr.self_failed = Some(error.shared());
+            fiber.cancel_current();
+            tr.generation
+        };
+        fiber.post(Intent::Fail(generation));
+        Ok(())
+    }
 }
 
 /// Withdraws a service: (1) marks this binding as being removed, so strict

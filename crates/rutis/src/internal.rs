@@ -129,4 +129,17 @@ pub trait CtxInternal: sealed::Sealed {
     /// what a typed event dispatched under a name chosen at run time needs
     /// (plugin code uses a type that overrides `Event::name`).
     fn named(&self, name: impl Into<std::sync::Arc<str>>) -> crate::events::Filtered<'_>;
+
+    /// Fail the plugin's own fiber with `error`, unloading the current
+    /// generation and entering [`FiberState::Failed`](crate::host::FiberState::Failed).
+    /// Returns at once; the unload runs on the fiber's driver after the
+    /// current apply or callback returns, so never wait for it from inside
+    /// the plugin. The root cannot fail itself this way.
+    ///
+    /// Only the generation this context belongs to can fail itself: a
+    /// context kept past a restart, used while a restart, eviction or
+    /// dispose is already stopping it, or called a second time on the same
+    /// generation gets [`ErrorKind::InactiveEffect`](crate::host::ErrorKind::InactiveEffect)
+    /// (or [`ErrorKind::Closed`](crate::host::ErrorKind::Closed) while closing).
+    fn fail_self(&self, error: Error) -> Result<(), Error>;
 }

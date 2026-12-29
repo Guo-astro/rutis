@@ -272,6 +272,10 @@ pub(crate) enum Intent {
     /// that point. The mailbox order answers whether the fiber has settled.
     Settle(Arc<TransitionTask>),
     Restart(Arc<TransitionTask>),
+    /// Fail the given generation into `Failed` with the error recorded in
+    /// `Trans::self_failed` (`CtxInternal::fail_self`). Ignored if the
+    /// fiber has moved past that generation or is no longer `Active`.
+    Fail(u64),
     Dispose,
     Shutdown(Arc<TransitionTask>),
 }
@@ -354,6 +358,10 @@ pub(crate) struct Trans {
     /// token itself, see `CtxHost::cancellation_token`) leaves it false, so
     /// its error is still a failed load.
     pub pre_cancelled: bool,
+    /// Failure reported for the current generation by `CtxInternal::fail_self`.
+    /// Cleared when a new generation starts in `load()` or when consumed by
+    /// `load()` / `fail_active()`.
+    pub self_failed: Option<Arc<ErrorKind>>,
 }
 
 /// What a status delivery goes to in a shuttle model (`core/D24a`, model 25).
@@ -1129,6 +1137,7 @@ impl FiberInner {
             // starts cancelled: the driver is stopping it before its
             // `apply` runs, so an error from it is not a failed load (#968).
             tr.pre_cancelled = tr.pending_restarts > 0;
+            tr.self_failed = None;
             if tr.pre_cancelled {
                 token.cancel();
             }
@@ -1232,10 +1241,20 @@ impl FiberInner {
                         *this.last_deps.lock().unwrap() = Some(fresh);
                     }
                 }
-                {
+                let self_failed = {
                     let mut tr = this.transition.lock().unwrap();
-                    tr.error = None;
-                    Self::set_state(this, &mut tr, FiberState::Active);
+                    if let Some(error) = tr.self_failed.take() {
+                        Some(error)
+                    } else {
+                        tr.error = None;
+                        Self::set_state(this, &mut tr, FiberState::Active);
+                        None
+                    }
+                };
+                if let Some(error) = self_failed {
+                    let failed_deps = this.last_deps.lock().unwrap().clone().unwrap_or(deps);
+                    Self::fail_load_with(this, error, false, failed_deps, true).await;
+                    return;
                 }
                 // 通知本 fiber 提供的服务键:后到消费者激活
                 let provided: Vec<TypeKey> = {
@@ -1250,20 +1269,30 @@ impl FiberInner {
                     shared.registry.notify_key_changed(&key);
                 }
             }
-            // apply 报告声明的依赖在门控之后、取用之前消失。证据是本代的
-            // 访问记录:确有一次对声明依赖的严格读取因"不可用"而失败(被摘除、
-            // 提供者失活、check 拒绝)——门控之后依赖确实失效过,哪怕此刻已
-            // 恢复。这一代视同被驱逐,回滚后回到 Pending(不进粘性 Failed);
-            // 已恢复则立即重查装载。没有这样的读取时不认这个理由,按普通
-            // 失败处理,避免装载循环。apply 原样返回这次严格读取的错误
-            // (`require(..)?`)与 `InjectUnsatisfied` 同样处理(#438)。
-            Err(e) if this.reports_a_lost_dependency(&e) => {
-                Self::unload(this, NextState::Pending).await;
-                if this.resolve_deps().1.is_empty() {
-                    this.post(Intent::RefreshDeps);
+            Err(e) => {
+                let self_failed = this.transition.lock().unwrap().self_failed.take();
+                if let Some(error) = self_failed {
+                    if e.is_panic() {
+                        Self::fail_load(this, e, deps).await;
+                    } else {
+                        Self::fail_load_with(this, error, false, deps, true).await;
+                    }
+                } else if this.reports_a_lost_dependency(&e) {
+                    // apply 报告声明的依赖在门控之后、取用之前消失。证据是本代的
+                    // 访问记录:确有一次对声明依赖的严格读取因"不可用"而失败(被摘除、
+                    // 提供者失活、check 拒绝)——门控之后依赖确实失效过,哪怕此刻已
+                    // 恢复。这一代视同被驱逐,回滚后回到 Pending(不进粘性 Failed);
+                    // 已恢复则立即重查装载。没有这样的读取时不认这个理由,按普通
+                    // 失败处理,避免装载循环。apply 原样返回这次严格读取的错误
+                    // (`require(..)?`)与 `InjectUnsatisfied` 同样处理(#438)。
+                    Self::unload(this, NextState::Pending).await;
+                    if this.resolve_deps().1.is_empty() {
+                        this.post(Intent::RefreshDeps);
+                    }
+                } else {
+                    Self::fail_load(this, e, deps).await;
                 }
             }
-            Err(e) => Self::fail_load(this, e, deps).await,
         }
         this.flush_status();
     }
@@ -1300,6 +1329,17 @@ impl FiberInner {
         error: Error,
         deps: HashSet<(PluginId, u64, TypeKey, Option<ScopeId>)>,
     ) {
+        let is_panic = error.is_panic();
+        Self::fail_load_with(this, error.shared(), is_panic, deps, false).await;
+    }
+
+    async fn fail_load_with(
+        this: &Arc<Self>,
+        error: Arc<ErrorKind>,
+        is_panic: bool,
+        deps: HashSet<(PluginId, u64, TypeKey, Option<ScopeId>)>,
+        self_failed: bool,
+    ) {
         let pre_cancelled = {
             let _admission = this.ctx.shared().admission.lock().unwrap();
             let mut tr = this.transition.lock().unwrap();
@@ -1315,8 +1355,8 @@ impl FiberInner {
             }
         };
         if let Some(next) = pre_cancelled {
-            if error.is_panic() {
-                (this.ctx.error_sink())(error.shared());
+            if is_panic {
+                (this.ctx.error_sink())(error);
             }
             Self::unload(this, next).await;
             return;
@@ -1324,9 +1364,57 @@ impl FiberInner {
         this.flush_status();
         // A load that failed because it was being stopped (a dispose,
         // restart or shutdown cancelled it) is no failed start to report.
-        let stopping = this.token.lock().unwrap().is_cancelled()
+        // `fail_self` cancels the generation token itself to unwind a
+        // running apply, so only external closure suppresses its report.
+        let stopping = (!self_failed && this.token.lock().unwrap().is_cancelled())
             || this.closing.load(Ordering::SeqCst)
             || this.ctx.shared().closing.load(Ordering::SeqCst);
+        Self::finish_fail(this, error, deps, stopping).await;
+    }
+
+    /// Unload an `Active` generation that failed itself via
+    /// [`CtxInternal::fail_self`], keeping `last_deps` so `Failed` stays
+    /// sticky until dependencies change or an explicit restart runs.
+    async fn fail_active(this: &Arc<Self>, generation: u64) {
+        if this.closing.load(Ordering::SeqCst) || this.ctx.shared().closing.load(Ordering::SeqCst) {
+            return;
+        }
+        let error = {
+            let _admission = this.ctx.shared().admission.lock().unwrap();
+            let mut tr = this.transition.lock().unwrap();
+            if tr.terminal_task.is_some() {
+                None
+            } else if tr.generation != generation || tr.state != FiberState::Active {
+                return;
+            } else {
+                let Some(error) = tr.self_failed.take() else {
+                    return;
+                };
+                Self::set_state(this, &mut tr, FiberState::Unloading);
+                Some(error)
+            }
+        };
+        let Some(error) = error else {
+            Self::unload_for_dispose(this).await;
+            return;
+        };
+        this.flush_status();
+        let deps = this.last_deps.lock().unwrap().clone().unwrap_or_default();
+        let stopping =
+            this.closing.load(Ordering::SeqCst) || this.ctx.shared().closing.load(Ordering::SeqCst);
+        Self::finish_fail(this, error, deps, stopping).await;
+    }
+
+    /// Complete the `Unloading -> Failed` transition shared by `fail_load`
+    /// and `fail_active`: cancel the generation, wait for running event
+    /// calls, drain effects, preserve `last_deps`, publish `Failed`, and
+    /// notify the error sink.
+    async fn finish_fail(
+        this: &Arc<Self>,
+        error: Arc<ErrorKind>,
+        deps: HashSet<(PluginId, u64, TypeKey, Option<ScopeId>)>,
+        stopping: bool,
+    ) {
         this.cancel_current();
 
         this.wait_events().await;
@@ -1337,7 +1425,7 @@ impl FiberInner {
         for e in &cleanup_errors {
             sink(e.clone());
         }
-        let mut combined = vec![error.shared()];
+        let mut combined = vec![error];
         combined.extend(cleanup_errors);
         let arc = aggregate_arcs(combined).expect("failure present");
         {
@@ -1549,6 +1637,7 @@ pub(crate) async fn drive(this: Arc<FiberInner>, mut rx: mpsc::UnboundedReceiver
                     }
                     complete_task(&this, task);
                 }
+                Intent::Fail(generation) => FiberInner::fail_active(&this, generation).await,
                 Intent::Dispose => {
                     if this.closing.load(Ordering::SeqCst) {
                         this.wait_events().await;
@@ -1954,6 +2043,7 @@ fn spawn_fiber_inner(
                 terminal_task: closed_task,
                 pending_restarts: 0,
                 pre_cancelled: false,
+                self_failed: None,
             }),
             snapshot_tx: snapshot_tx.clone(),
             snapshot_rx,

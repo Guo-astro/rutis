@@ -4,7 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rutis::host::diagnostics::{ServiceChange, ServiceChanged};
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, PluginId, TypeKey};
+use rutis::host::{
+    BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberState, FiberStatusChanged, PluginId,
+    TypeKey,
+};
+use rutis::internal::CtxInternal;
 use rutis::{Ctx, Error};
 use rutis_test_support::until;
 
@@ -296,4 +300,304 @@ async fn set_config_stores_without_restarting() {
     view.restart().await.unwrap();
     assert_eq!(*builds.lock().unwrap(), [1, 2]);
     assert_ne!(view.instance(), root.instance());
+}
+
+/// Provides a service, registers a cleanup, and exposes its context so the
+/// test can fail it after it is active.
+struct ActiveFailer {
+    kept: Arc<Mutex<Vec<Ctx>>>,
+    cleaned: Arc<std::sync::atomic::AtomicUsize>,
+    injects: Vec<TypeKey>,
+}
+
+impl DynPlugin for ActiveFailer {
+    fn name(&self) -> &str {
+        "active-failer"
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        self.injects.clone()
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<Effect, Error>> {
+        let kept = self.kept.clone();
+        let cleaned = self.cleaned.clone();
+        Box::pin(async move {
+            ctx.provide(42u32)?;
+            let cleaned_effect = cleaned.clone();
+            ctx.effect(move || async move {
+                cleaned_effect.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })?;
+            kept.lock().unwrap().push(ctx.clone());
+            Ok(Effect::Done)
+        })
+    }
+}
+
+/// Fails itself from inside apply, after registering a service, an effect,
+/// and returning a disposer.
+struct ApplyFailer {
+    cleaned: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl DynPlugin for ApplyFailer {
+    fn name(&self) -> &str {
+        "apply-failer"
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<Effect, Error>> {
+        let cleaned = self.cleaned.clone();
+        Box::pin(async move {
+            ctx.provide(99u32)?;
+            let cleaned_effect = cleaned.clone();
+            ctx.effect(move || async move {
+                cleaned_effect.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })?;
+            ctx.fail_self(Error::msg("failed during apply"))?;
+            let cleaned_apply = cleaned.clone();
+            Ok(Effect::Disposer(Box::new(move || {
+                cleaned_apply.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_can_fail_itself_while_active() {
+    let reported: Arc<Mutex<Vec<Arc<ErrorKind>>>> = Arc::default();
+    let sink_log = reported.clone();
+    let root = Ctx::root_with_sink(
+        tokio::runtime::Handle::current(),
+        Arc::new(move |error| sink_log.lock().unwrap().push(error)),
+    );
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let cleaned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transitions: Arc<Mutex<Vec<(u64, FiberState, FiberState)>>> = Arc::default();
+    let view = root.plugin(ActiveFailer {
+        kept: kept.clone(),
+        cleaned: cleaned.clone(),
+        injects: Vec::new(),
+    });
+    let id = view.id;
+    let log = transitions.clone();
+    root.on::<FiberStatusChanged>(move |ev, _| {
+        if ev.plugin_id == id {
+            log.lock().unwrap().push((ev.generation, ev.from, ev.to));
+        }
+        async { Ok(None) }
+    })
+    .unwrap();
+    (&view).await.unwrap();
+    assert_eq!(root.get::<u32>().as_deref(), Some(&42));
+    let generation = view.state().generation;
+    let ctx = kept.lock().unwrap()[0].clone();
+
+    ctx.fail_self(Error::msg("runtime boom")).unwrap();
+    // A second call on the same generation is refused; root cannot fail itself.
+    assert!(matches!(
+        ctx.fail_self(Error::msg("second"))
+            .map_err(Error::into_kind),
+        Err(ErrorKind::InactiveEffect)
+    ));
+    assert!(root.fail_self(Error::msg("root")).is_err());
+
+    settled(&view, FiberState::Failed).await;
+    let snapshot = view.state();
+    assert_eq!(snapshot.generation, generation, "no synthetic restart");
+    assert!(
+        snapshot
+            .error
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("runtime boom")),
+        "{:?}",
+        snapshot.error
+    );
+    assert!(root.get::<u32>().is_none(), "service withdrawn on fail");
+    assert_eq!(
+        cleaned.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "cleanup ran once"
+    );
+    until(
+        || {
+            transitions
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, _, to)| *to == FiberState::Failed)
+        },
+        "failed status event",
+    )
+    .await;
+    let tail: Vec<_> = transitions
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|(_, from, to)| {
+            (*from == FiberState::Active && *to == FiberState::Unloading)
+                || (*from == FiberState::Unloading && *to == FiberState::Failed)
+                || *to == FiberState::Pending
+        })
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            (generation, FiberState::Active, FiberState::Unloading),
+            (generation, FiberState::Unloading, FiberState::Failed),
+        ]
+    );
+    assert!(
+        reported.lock().unwrap().iter().any(|error| matches!(
+            &**error,
+            ErrorKind::StartFailed { plugin, error }
+                if plugin == "active-failer" && error.to_string().contains("runtime boom")
+        )),
+        "{:?}",
+        reported.lock().unwrap()
+    );
+
+    // Disposing the failed fiber still transitions cleanly to Disposed.
+    view.dispose().await.unwrap();
+    assert_eq!(view.state().state, FiberState::Disposed);
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_plugin_can_fail_itself_during_apply() {
+    let root = Ctx::root().unwrap();
+    let cleaned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let view = root.plugin(ApplyFailer {
+        cleaned: cleaned.clone(),
+    });
+    let err = (&view).await.expect_err("self-failed during apply");
+    assert!(err.to_string().contains("failed during apply"), "{err}");
+    assert_eq!(view.state().state, FiberState::Failed);
+    assert!(root.get::<u32>().is_none(), "service rolled back");
+    assert_eq!(
+        cleaned.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "both ctx.effect and apply's returned Effect::Disposer ran"
+    );
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stale_context_cannot_fail_the_next_generation() {
+    let root = Ctx::root().unwrap();
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let view = root.plugin(Keeper(kept.clone()));
+    (&view).await.unwrap();
+    let first = kept.lock().unwrap()[0].clone();
+    view.restart().await.unwrap();
+    assert!(matches!(
+        first
+            .fail_self(Error::msg("stale"))
+            .map_err(Error::into_kind),
+        Err(ErrorKind::InactiveEffect)
+    ));
+    assert_eq!(view.state().state, FiberState::Active);
+
+    let second = kept.lock().unwrap()[1].clone();
+    second.fail_self(Error::msg("current")).unwrap();
+    settled(&view, FiberState::Failed).await;
+    root.shutdown().await.unwrap();
+}
+
+struct DepProvider;
+
+impl DynPlugin for DepProvider {
+    fn name(&self) -> &str {
+        "dep-provider"
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<Effect, Error>> {
+        Box::pin(async move {
+            ctx.provide("dep")?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_self_failed_plugin_stays_failed_until_a_dependency_changes() {
+    let root = Ctx::root().unwrap();
+    let provider = root.plugin(DepProvider);
+    (&provider).await.unwrap();
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let cleaned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let view = root.plugin(ActiveFailer {
+        kept: kept.clone(),
+        cleaned: cleaned.clone(),
+        injects: vec![TypeKey::of::<&'static str>()],
+    });
+    (&view).await.unwrap();
+    let first = kept.lock().unwrap()[0].clone();
+    first.fail_self(Error::msg("transient")).unwrap();
+    settled(&view, FiberState::Failed).await;
+
+    // Replacing the provider (new generation) retries the failed plugin.
+    provider.restart().await.unwrap();
+    settled(&view, FiberState::Active).await;
+    assert_eq!(root.get::<u32>().as_deref(), Some(&42));
+
+    // Failing again, then disposing the provider leaves Failed sticky.
+    let second = kept.lock().unwrap()[1].clone();
+    second.fail_self(Error::msg("transient-2")).unwrap();
+    settled(&view, FiberState::Failed).await;
+    provider.dispose().await.unwrap();
+    assert_eq!(view.state().state, FiberState::Failed);
+
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fail_self_racing_a_restart_or_dispose_settles_cleanly() {
+    for _ in 0..100 {
+        let root = Ctx::root().unwrap();
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let view = root.plugin(Keeper(kept.clone()));
+        (&view).await.unwrap();
+        let first = kept.lock().unwrap()[0].clone();
+        let restart = tokio::spawn(view.restart());
+        let failed = tokio::task::spawn_blocking(move || first.fail_self(Error::msg("race")))
+            .await
+            .unwrap();
+        let _ = restart.await.unwrap();
+        assert!(
+            matches!(
+                failed.map_err(Error::into_kind),
+                Ok(()) | Err(ErrorKind::InactiveEffect)
+            ),
+            "unexpected fail_self result"
+        );
+        // Restart queued after fail_self recovers the fiber to Active.
+        settled(&view, FiberState::Active).await;
+        root.shutdown().await.unwrap();
+    }
+
+    for _ in 0..100 {
+        let root = Ctx::root().unwrap();
+        let kept = Arc::new(Mutex::new(Vec::new()));
+        let view = root.plugin(Keeper(kept.clone()));
+        (&view).await.unwrap();
+        let first = kept.lock().unwrap()[0].clone();
+        let dispose = tokio::spawn(view.dispose());
+        let failed = tokio::task::spawn_blocking(move || first.fail_self(Error::msg("race")))
+            .await
+            .unwrap();
+        dispose.await.unwrap().unwrap();
+        assert!(
+            matches!(
+                failed.map_err(Error::into_kind),
+                Ok(()) | Err(ErrorKind::InactiveEffect)
+            ),
+            "unexpected fail_self result"
+        );
+        assert_eq!(view.state().state, FiberState::Disposed);
+        root.shutdown().await.unwrap();
+    }
 }
